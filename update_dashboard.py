@@ -1,0 +1,3470 @@
+#!/usr/bin/env python3
+"""
+US & Global Inflation Monitor — Zero-Dependency Data Pipeline & Dashboard Builder.
+
+Fetches live official inflation data from:
+  - FRED (US CPI, Core CPI, PCE, Core PCE, PPI, Core PPI, Goods, Services,
+    Shelter, OER, Rent, Services ex-Shelter, Dallas Trimmed PCE, Cleveland
+    Trimmed/Median CPI, Atlanta Core Sticky CPI, Breakevens, UMich, NBER Recessions)
+  - Federal Reserve Bank of Cleveland Inflation Nowcasting (historical pre-release
+    nowcasts vs. actuals for US surprise tracking + live upcoming month nowcasts)
+  - Eurostat (Eurozone HICP Headline & Core via prc_hicp_minr)
+  - UK Office for National Statistics (ONS mm23 Headline & Core CPI)
+  - Statistics Bureau of Japan / e-Stat (2025-Base Headline, Core ex-Fresh Food,
+    Core-Core ex-Fresh Food & Energy, and SA MoM)
+  - Bank of Canada Valet API (Headline CPI, CPI-Trim, CPI-Median, CPI Index)
+  - Reserve Bank of Australia Table G1 (Headline & Trimmed Mean CPI) +
+    OECD SDMX Monthly Australia CPI indicator
+
+Outputs:
+  - data/inflation_data.json
+  - data/weekly_email.html (Gmail-ready inline-CSS weekly digest)
+  - index.html
+  - us_global_inflation_dashboard.html
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import html as html_lib
+import io
+import json
+import math
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+START_DATE = "2004-01-01"
+FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start_date}"
+CLEVELAND_NOWCAST_YEAR_URL = (
+    "https://www.clevelandfed.org/-/media/files/webcharts/inflationnowcasting/nowcast_year.json"
+)
+CLEVELAND_NOWCAST_MONTH_URL = (
+    "https://www.clevelandfed.org/-/media/files/webcharts/inflationnowcasting/nowcast_month.json"
+)
+EUROSTAT_HICP_URL = (
+    "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_minr"
+    "?geo=EA&coicop18=TOTAL&coicop18=TOT_X_NRG_FOOD&unit=RCH_A&unit=RCH_M&sinceTimePeriod={start_ym}"
+)
+ONS_CSV_URL = (
+    "https://www.ons.gov.uk/generator?format=csv"
+    "&uri=/economy/inflationandpriceindices/timeseries/{code}/mm23"
+)
+ESTAT_JP_YOY_URL = "https://www.e-stat.go.jp/stat-search/file-download?statInfId=000040482955&fileKind=1"
+ESTAT_JP_SAMOM_URL = "https://www.e-stat.go.jp/stat-search/file-download?statInfId=000040482952&fileKind=1"
+BOC_VALET_URL = (
+    "https://www.bankofcanada.ca/valet/observations/"
+    "STATIC_TOTALCPICHANGE,CPI_TRIM,CPI_MEDIAN,CPI_COMMON,V41690973/json?start_date={start_date}"
+)
+RBA_G1_URL = "https://www.rba.gov.au/statistics/tables/csv/g1-data.csv"
+OECD_AUS_MONTHLY_URL = (
+    "https://sdmx.oecd.org/public/rest/data/OECD.SDD.TPS,DSD_PRICES@DF_PRICES_ALL,1.0/"
+    "AUS.M.N.CPI.PA._T+_TXCP01_NRG.N.GY?startPeriod=2024-01&format=csvfile"
+)
+DASHBOARD_URL = "https://msmwong.github.io/us-global-inflation-dashboard/"
+
+FRED_SERIES: Dict[str, Dict[str, str]] = {
+    "CPIAUCSL": {"name": "US Headline CPI (All Items, SA)", "units": "Index", "freq": "Monthly"},
+    "CPILFESL": {"name": "US Core CPI (ex Food & Energy, SA)", "units": "Index", "freq": "Monthly"},
+    "PCEPI": {"name": "US Headline PCE Price Index (SA)", "units": "Index", "freq": "Monthly"},
+    "PCEPILFE": {"name": "US Core PCE Price Index (SA)", "units": "Index", "freq": "Monthly"},
+    "PPIFIS": {"name": "US Headline PPI Final Demand (SA)", "units": "Index", "freq": "Monthly"},
+    "PPIFES": {"name": "US Core PPI Final Demand (SA)", "units": "Index", "freq": "Monthly"},
+    "CUSR0000SAC": {"name": "US CPI Goods / Commodities (SA)", "units": "Index", "freq": "Monthly"},
+    "CUSR0000SACL1E": {"name": "US CPI Core Goods (ex Food & Energy, SA)", "units": "Index", "freq": "Monthly"},
+    "CUSR0000SAS": {"name": "US CPI Services (SA)", "units": "Index", "freq": "Monthly"},
+    "CUSR0000SASLE": {"name": "US CPI Core Services (ex Energy, SA)", "units": "Index", "freq": "Monthly"},
+    "CUSR0000SAH1": {"name": "US CPI Shelter (SA)", "units": "Index", "freq": "Monthly"},
+    "CUSR0000SEHC": {"name": "US CPI Owners' Equivalent Rent (SA)", "units": "Index", "freq": "Monthly"},
+    "CUSR0000SEHA": {"name": "US CPI Rent of Primary Residence (SA)", "units": "Index", "freq": "Monthly"},
+    "CUSR0000SASL2RS": {"name": "US CPI Services ex-Shelter (Supercore, SA)", "units": "Index", "freq": "Monthly"},
+    "PCETRIM12M159SFRBDAL": {"name": "Dallas Fed Trimmed Mean PCE (12M %)", "units": "Percent", "freq": "Monthly"},
+    "PCETRIM1M158SFRBDAL": {"name": "Dallas Fed Trimmed Mean PCE (1M Ann %)", "units": "Percent", "freq": "Monthly"},
+    "TRMMEANCPIM159SFRBCLE": {"name": "Cleveland Fed 16% Trimmed-Mean CPI (YoY %)", "units": "Percent", "freq": "Monthly"},
+    "TRMMEANCPIM158SFRBCLE": {"name": "Cleveland Fed 16% Trimmed-Mean CPI (1M Ann %)", "units": "Percent", "freq": "Monthly"},
+    "MEDCPIM159SFRBCLE": {"name": "Cleveland Fed Median CPI (YoY %)", "units": "Percent", "freq": "Monthly"},
+    "MEDCPIM158SFRBCLE": {"name": "Cleveland Fed Median CPI (1M Ann %)", "units": "Percent", "freq": "Monthly"},
+    "CORESTICKM159SFRBATL": {"name": "Atlanta Fed Core Sticky CPI (YoY %)", "units": "Percent", "freq": "Monthly"},
+    "T5YIE": {"name": "5-Year Breakeven Inflation Rate", "units": "Percent", "freq": "Daily"},
+    "T5YIFR": {"name": "5Y5Y Forward Inflation Expectation Rate", "units": "Percent", "freq": "Daily"},
+    "MICH": {"name": "UMich 1-Year Inflation Expectations", "units": "Percent", "freq": "Monthly"},
+    "USREC": {"name": "NBER Recession Indicator", "units": "Binary", "freq": "Monthly"},
+}
+
+MONTH_ABBR = {
+    "JAN": "01", "FEB": "02", "MAR": "03", "APR": "04", "MAY": "05", "JUN": "06",
+    "JUL": "07", "AUG": "08", "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12",
+}
+
+
+def fetch_bytes(
+    url: str,
+    timeout: int = 30,
+    label: str = "",
+    user_agent: Optional[str] = None,
+) -> Tuple[bytes, str]:
+    """Fetch raw bytes using curl (HTTP/2 -> HTTP/1.1 with retry), falling back to urllib."""
+    curl_bin = shutil.which("curl")
+    errors: List[str] = []
+
+    if curl_bin:
+        attempts = [
+            ("--http2", "curl/http2", 1, 1.0),
+            ("--http1.1", "curl/http1.1", 1, 2.5),
+            ("--http1.1", "curl/http1.1", 2, 5.0),
+            ("--http1.1", "curl/http1.1", 3, 0.0),
+        ]
+        for proto_flag, transport, attempt, delay in attempts:
+            cmd = [
+                curl_bin,
+                "-fsSL",
+                proto_flag,
+                "--connect-timeout",
+                "12",
+                "--max-time",
+                str(timeout),
+            ]
+            if user_agent:
+                cmd.extend(["-H", f"User-Agent: {user_agent}"])
+            cmd.append(url)
+            try:
+                proc = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
+            except subprocess.TimeoutExpired:
+                errors.append(f"{transport}#{attempt}: timeout")
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            if proc.returncode == 0 and proc.stdout:
+                return proc.stdout, transport
+            err = (proc.stderr.decode("utf-8", errors="replace") if proc.stderr else f"exit {proc.returncode}").strip()
+            errors.append(f"{transport}#{attempt}: {err[:120]}")
+            if delay > 0:
+                time.sleep(delay)
+
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent or "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read()
+            if data:
+                return data, "urllib"
+    except Exception as exc:
+        errors.append(f"urllib: {exc}")
+
+    raise RuntimeError(f"Failed to fetch {label or url}: " + " | ".join(errors))
+
+
+def fetch_text(
+    url: str,
+    timeout: int = 30,
+    label: str = "",
+    encoding: str = "utf-8",
+    user_agent: Optional[str] = None,
+) -> Tuple[str, str]:
+    raw, transport = fetch_bytes(url, timeout=timeout, label=label, user_agent=user_agent)
+    return raw.decode(encoding, errors="replace"), transport
+
+
+def parse_fred_csv(csv_text: str) -> List[Tuple[str, float]]:
+    rows: List[Tuple[str, float]] = []
+    reader = csv.reader(io.StringIO(csv_text))
+    header = next(reader, None)
+    if not header or len(header) < 2:
+        return rows
+    for row in reader:
+        if len(row) < 2:
+            continue
+        date_str = row[0].strip()
+        val_str = row[1].strip()
+        if not date_str or not val_str or val_str == ".":
+            continue
+        try:
+            val = float(val_str)
+            if math.isfinite(val):
+                rows.append((date_str, val))
+        except ValueError:
+            continue
+    rows.sort(key=lambda x: x[0])
+    return rows
+
+
+def rnum(val: Optional[float], digits: int = 2) -> Optional[float]:
+    if val is None or not math.isfinite(val):
+        return None
+    res = round(val, digits)
+    return 0.0 if res == 0.0 else res
+
+
+def rolling_mean(values: List[Optional[float]], window: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = []
+    for i in range(len(values)):
+        if i + 1 < window:
+            out.append(None)
+            continue
+        sl = values[i + 1 - window : i + 1]
+        if any(v is None for v in sl):
+            out.append(None)
+        else:
+            out.append(sum(v for v in sl if v is not None) / window)
+    return out
+
+
+def mean_std(vals: List[float]) -> Tuple[Optional[float], Optional[float]]:
+    if not vals:
+        return None, None
+    m = sum(vals) / len(vals)
+    if len(vals) < 2:
+        return m, None
+    var = sum((x - m) ** 2 for x in vals) / (len(vals) - 1)
+    return m, math.sqrt(var)
+
+
+def classify_surprise(
+    delta: Optional[float],
+    mild_thresh: float = 0.03,
+    strong_thresh: float = 0.08,
+) -> Dict[str, str]:
+    """Classify positive (hotter/upside) vs negative (cooler/downside) inflation surprise."""
+    if delta is None or not math.isfinite(delta):
+        return {"code": "na", "label": "N/A", "pill": "pill-neutral"}
+    if delta >= strong_thresh:
+        return {"code": "upside", "label": "Upside", "pill": "pill-alert"}
+    if delta >= mild_thresh:
+        return {"code": "mild_upside", "label": "Mild Upside", "pill": "pill-warn"}
+    if delta <= -strong_thresh:
+        return {"code": "downside", "label": "Downside", "pill": "pill-ok"}
+    if delta <= -mild_thresh:
+        return {"code": "mild_downside", "label": "Mild Downside", "pill": "pill-cool"}
+    return {"code": "inline", "label": "In-Line", "pill": "pill-neutral"}
+
+
+def compute_index_metrics(obs: List[Tuple[str, float]]) -> List[Dict[str, Any]]:
+    """Given monthly (YYYY-MM-DD, index) observations, compute YoY, MoM, 3M SAAR, 6M SAAR, 3M MA of MoM."""
+    by_date = dict(obs)
+    dates = [d for d, _ in obs]
+    vals = [v for _, v in obs]
+
+    def shift_months(iso: str, delta_m: int) -> str:
+        y, m, _ = map(int, iso.split("-"))
+        total = y * 12 + (m - 1) + delta_m
+        ny, nm = divmod(total, 12)
+        return f"{ny:04d}-{nm + 1:02d}-01"
+
+    def get_base(target_iso: str) -> Optional[float]:
+        v = by_date.get(target_iso)
+        if v is not None and v > 0:
+            return v
+        # Bridge a single missing interior survey month (e.g. Oct 2025 BLS CPI gap)
+        v_prev = by_date.get(shift_months(target_iso, -1))
+        v_next = by_date.get(shift_months(target_iso, 1))
+        if v_prev is not None and v_next is not None and v_prev > 0 and v_next > 0:
+            return math.sqrt(v_prev * v_next)
+        return None
+
+    moms: List[Optional[float]] = []
+    yoys: List[Optional[float]] = []
+    saar3s: List[Optional[float]] = []
+    saar6s: List[Optional[float]] = []
+
+    for d, cur in zip(dates, vals):
+        p1 = get_base(shift_months(d, -1))
+        p3 = get_base(shift_months(d, -3))
+        p6 = get_base(shift_months(d, -6))
+        p12 = get_base(shift_months(d, -12))
+        mom = ((cur / p1) - 1.0) * 100.0 if (p1 and p1 > 0) else None
+        s3 = (((cur / p3) ** 4) - 1.0) * 100.0 if (p3 and p3 > 0) else None
+        s6 = (((cur / p6) ** 2) - 1.0) * 100.0 if (p6 and p6 > 0) else None
+        yoy = ((cur / p12) - 1.0) * 100.0 if (p12 and p12 > 0) else None
+        moms.append(mom)
+        saar3s.append(s3)
+        saar6s.append(s6)
+        yoys.append(yoy)
+
+    mom_ma3 = rolling_mean(moms, 3)
+    mom_ma6 = rolling_mean(moms, 6)
+    yoy_ma3 = rolling_mean(yoys, 3)
+
+    rows: List[Dict[str, Any]] = []
+    for i, d in enumerate(dates):
+        # Prior 6M avg MoM (excluding current month) for statistical trend surprise
+        prior_moms = [moms[j] for j in range(max(0, i - 6), i) if moms[j] is not None]
+        prior_12m_moms = [moms[j] for j in range(max(0, i - 12), i) if moms[j] is not None]
+        mom_surprise: Optional[float] = None
+        mom_z: Optional[float] = None
+        if moms[i] is not None and len(prior_moms) >= 3:
+            pm6 = sum(prior_moms) / len(prior_moms)
+            mom_surprise = moms[i] - pm6
+        if moms[i] is not None and len(prior_12m_moms) >= 6:
+            m12, sd12 = mean_std(prior_12m_moms)
+            if m12 is not None and sd12 and sd12 > 1e-6:
+                mom_z = (moms[i] - m12) / sd12
+        momentum_gap = (saar3s[i] - yoys[i]) if (saar3s[i] is not None and yoys[i] is not None) else None
+        rows.append(
+            {
+                "date": d,
+                "level": rnum(vals[i], 3),
+                "yoy": rnum(yoys[i], 2),
+                "mom": rnum(moms[i], 2),
+                "saar3": rnum(saar3s[i], 2),
+                "saar6": rnum(saar6s[i], 2),
+                "mom_ma3": rnum(mom_ma3[i], 2),
+                "mom_ma6": rnum(mom_ma6[i], 2),
+                "yoy_ma3": rnum(yoy_ma3[i], 2),
+                "mom_vs_6m": rnum(mom_surprise, 2),
+                "mom_z": rnum(mom_z, 2),
+                "momentum_gap": rnum(momentum_gap, 2),
+            }
+        )
+    return rows
+
+
+def extract_recession_spans(usrec: List[Tuple[str, float]]) -> List[Dict[str, str]]:
+    spans: List[Dict[str, str]] = []
+    in_rec = False
+    start = ""
+    prev_date = ""
+    for date_str, val in usrec:
+        is_rec = val >= 0.5
+        if is_rec and not in_rec:
+            start = date_str
+            in_rec = True
+        elif not is_rec and in_rec:
+            spans.append({"start": start, "end": date_str})
+            in_rec = False
+        prev_date = date_str
+    if in_rec and start:
+        spans.append({"start": start, "end": prev_date})
+    return spans
+
+
+def parse_cleveland_nowcast(json_text: str) -> Tuple[Dict[str, Dict[str, Optional[float]]], str]:
+    """Parse Cleveland Fed nowcast_year.json or nowcast_month.json.
+
+    Returns a dict keyed by 'YYYY-MM-01' containing pre-release final nowcasts,
+    official actuals (when released), and computed surprises (actual - nowcast).
+    """
+    payload = json.loads(json_text)
+    out: Dict[str, Dict[str, Optional[float]]] = {}
+    as_of = ""
+
+    name_map = {
+        "CPI Inflation": "cpi_nc",
+        "Core CPI Inflation": "core_cpi_nc",
+        "PCE Inflation": "pce_nc",
+        "Core PCE Inflation": "core_pce_nc",
+        "Actual CPI Inflation": "cpi_act",
+        "Actual Core CPI Inflation": "core_cpi_act",
+        "Actual PCE Inflation": "pce_act",
+        "Actual Core PCE Inflation": "core_pce_act",
+    }
+
+    for entry in payload:
+        chart = entry.get("chart", {})
+        sub = str(chart.get("subcaption", "")).strip()
+        if chart.get("_comment"):
+            as_of = str(chart["_comment"]).strip()
+        if "-" not in sub:
+            continue
+        parts = sub.split("-")
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        iso = f"{int(parts[0]):04d}-{int(parts[1]):02d}-01"
+        rec: Dict[str, Optional[float]] = {k: None for k in name_map.values()}
+        for ds in entry.get("dataset", []):
+            sname = ds.get("seriesname", "").strip()
+            key = name_map.get(sname)
+            if not key:
+                continue
+            vals = []
+            for d in ds.get("data", []):
+                v = d.get("value")
+                if v is not None and str(v).strip() != "":
+                    try:
+                        fv = float(v)
+                        if math.isfinite(fv):
+                            vals.append(fv)
+                    except ValueError:
+                        pass
+            if vals:
+                rec[key] = vals[-1]
+
+        for base in ("cpi", "core_cpi", "pce", "core_pce"):
+            act = rec.get(f"{base}_act")
+            nc = rec.get(f"{base}_nc")
+            rec[f"{base}_surp"] = (act - nc) if (act is not None and nc is not None) else None
+        out[iso] = rec
+    return out, as_of
+
+
+def parse_eurostat_hicp(json_text: str) -> Dict[str, Dict[str, Dict[str, float]]]:
+    """Parse Eurostat JSON-stat 2.0 response from prc_hicp_minr.
+
+    Returns nested dict: out[coicop][unit][YYYY-MM-01] = float.
+    """
+    j = json.loads(json_text)
+    dims = j["id"]
+    sizes = j["size"]
+    dim_maps: Dict[str, Dict[int, str]] = {}
+    for d in dims:
+        idx_map = j["dimension"][d]["category"]["index"]
+        dim_maps[d] = {pos: code for code, pos in idx_map.items()}
+
+    strides: List[int] = []
+    acc = 1
+    for s in reversed(sizes):
+        strides.append(acc)
+        acc *= s
+    strides.reverse()
+
+    out: Dict[str, Dict[str, Dict[str, float]]] = {}
+    for flat_str, val in j.get("value", {}).items():
+        if val is None:
+            continue
+        try:
+            fv = float(val)
+            if not math.isfinite(fv):
+                continue
+        except (TypeError, ValueError):
+            continue
+        rem = int(flat_str)
+        coords: Dict[str, str] = {}
+        for d, st in zip(dims, strides):
+            pos, rem = divmod(rem, st)
+            coords[d] = dim_maps[d][pos]
+        t = coords.get("time", "")
+        if len(t) == 7 and t[4] == "-":
+            iso = f"{t}-01"
+            coicop = coords.get("coicop18", "")
+            unit = coords.get("unit", "")
+            out.setdefault(coicop, {}).setdefault(unit, {})[iso] = fv
+    return out
+
+
+def parse_ons_mm23_csv(csv_text: str, start_date: str = START_DATE) -> Dict[str, float]:
+    """Parse ONS mm23 CSV rows like '"2026 OCT","3.6"' into {YYYY-MM-01: float}."""
+    out: Dict[str, float] = {}
+    reader = csv.reader(io.StringIO(csv_text))
+    for row in reader:
+        if len(row) < 2:
+            continue
+        period = row[0].strip().upper()
+        val_str = row[1].strip()
+        parts = period.split()
+        if len(parts) == 2 and parts[0].isdigit() and len(parts[0]) == 4 and parts[1] in MONTH_ABBR:
+            iso = f"{parts[0]}-{MONTH_ABBR[parts[1]]}-01"
+            if iso < start_date:
+                continue
+            try:
+                fv = float(val_str)
+                if math.isfinite(fv):
+                    out[iso] = fv
+            except ValueError:
+                continue
+    return out
+
+
+def parse_estat_jp_csv(
+    raw_bytes: bytes,
+    target_codes: Dict[str, str],
+    start_date: str = START_DATE,
+) -> Dict[str, Dict[str, float]]:
+    """Parse Japan e-Stat 2025-base CPI CSV matching Group/Item code row (row 2).
+
+    target_codes maps output key -> e-Stat 4-digit code (e.g. '0001', '0161', '0178').
+    """
+    text = raw_bytes.decode("cp932", errors="replace") if b"\x82" in raw_bytes[:500] else raw_bytes.decode("utf-8", errors="replace")
+    rows = list(csv.reader(io.StringIO(text)))
+    col_indices: Dict[str, int] = {}
+    # Search rows 1..4 for code row
+    for r in rows[:5]:
+        for idx, cell in enumerate(r):
+            c = cell.strip()
+            for out_key, code in target_codes.items():
+                if c == code and out_key not in col_indices:
+                    col_indices[out_key] = idx
+
+    out: Dict[str, Dict[str, float]] = {k: {} for k in target_codes}
+    for r in rows[4:]:
+        if not r:
+            continue
+        ym = r[0].strip()
+        if len(ym) == 6 and ym.isdigit():
+            iso = f"{ym[:4]}-{ym[4:6]}-01"
+            if iso < start_date:
+                continue
+            for out_key, col_i in col_indices.items():
+                if col_i < len(r):
+                    vs = r[col_i].strip()
+                    if vs and vs not in ("-", "...", "x"):
+                        try:
+                            fv = float(vs)
+                            if math.isfinite(fv):
+                                out[out_key][iso] = fv
+                        except ValueError:
+                            pass
+    return out
+
+
+def parse_boc_valet(json_text: str) -> Dict[str, Dict[str, float]]:
+    j = json.loads(json_text)
+    keys = ["STATIC_TOTALCPICHANGE", "CPI_TRIM", "CPI_MEDIAN", "CPI_COMMON", "V41690973"]
+    out: Dict[str, Dict[str, float]] = {k: {} for k in keys}
+    for obs in j.get("observations", []):
+        d = obs.get("d", "")
+        if len(d) != 10:
+            continue
+        for k in keys:
+            cell = obs.get(k)
+            if isinstance(cell, dict) and cell.get("v") not in (None, ""):
+                try:
+                    fv = float(cell["v"])
+                    if math.isfinite(fv):
+                        out[k][d] = fv
+                except ValueError:
+                    pass
+    return out
+
+
+def parse_rba_g1(csv_text: str, start_date: str = START_DATE) -> Dict[str, Dict[str, float]]:
+    """Parse RBA Table G1 quarterly inflation CSV."""
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    sid_row_idx = -1
+    for i, r in enumerate(rows[:20]):
+        if r and "Series ID" in r[0]:
+            sid_row_idx = i
+            break
+    if sid_row_idx < 0:
+        raise RuntimeError("RBA Table G1: could not locate Series ID row.")
+
+    col_map: Dict[str, int] = {c.strip(): idx for idx, c in enumerate(rows[sid_row_idx])}
+    wanted = ["GCPIAGYP", "GCPIOCPMTMYP", "GCPIOCPMWMYP", "GCPIAGSAQP", "GCPIAGQP"]
+    out: Dict[str, Dict[str, float]] = {k: {} for k in wanted}
+
+    for r in rows[sid_row_idx + 1 :]:
+        if not r or "/" not in r[0]:
+            continue
+        parts = r[0].strip().split("/")
+        if len(parts) != 3:
+            continue
+        try:
+            dd, mm, yyyy = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        iso = f"{yyyy:04d}-{mm:02d}-01"
+        if iso < start_date:
+            continue
+        for k in wanted:
+            idx = col_map.get(k)
+            if idx is not None and idx < len(r):
+                vs = r[idx].strip()
+                if vs:
+                    try:
+                        fv = float(vs)
+                        if math.isfinite(fv):
+                            out[k][iso] = fv
+                    except ValueError:
+                        pass
+    return out
+
+
+def parse_oecd_aus_monthly(csv_text: str) -> Dict[str, Dict[str, float]]:
+    """Parse OECD monthly Australia CPI YoY CSV."""
+    reader = csv.DictReader(io.StringIO(csv_text))
+    out: Dict[str, Dict[str, float]] = {"headline": {}, "core": {}}
+    for row in reader:
+        exp = row.get("EXPENDITURE", "").strip()
+        tp = row.get("TIME_PERIOD", "").strip()
+        val_s = row.get("OBS_VALUE", "").strip()
+        if len(tp) == 7 and tp[4] == "-" and val_s:
+            try:
+                fv = float(val_s)
+            except ValueError:
+                continue
+            iso = f"{tp}-01"
+            if exp == "_T":
+                out["headline"][iso] = fv
+            elif exp == "_TXCP01_NRG":
+                out["core"][iso] = fv
+    return out
+
+
+def build_country_series(
+    code: str,
+    name: str,
+    target: float,
+    target_label: str,
+    source: str,
+    freq: str,
+    headline_yoy: Dict[str, float],
+    core_yoy: Dict[str, float],
+    headline_mom: Dict[str, float],
+    core_label: str = "Core CPI",
+    extra_latest: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Assemble standardized international country inflation time series & surprise stats."""
+    dates = sorted(set(headline_yoy.keys()) | set(core_yoy.keys()))
+    h_vals = [headline_yoy.get(d) for d in dates]
+    c_vals = [core_yoy.get(d) for d in dates]
+    h_ma3 = rolling_mean(h_vals, 3)
+    c_ma3 = rolling_mean(c_vals, 3)
+
+    rows: List[Dict[str, Any]] = []
+    for i, d in enumerate(dates):
+        hv = h_vals[i]
+        cv = c_vals[i]
+        mv = headline_mom.get(d)
+        # Prior 3 observations average for headline & core trend surprise
+        p3_h = [h_vals[j] for j in range(max(0, i - 3), i) if h_vals[j] is not None]
+        p3_c = [c_vals[j] for j in range(max(0, i - 3), i) if c_vals[j] is not None]
+        p12_h = [h_vals[j] for j in range(max(0, i - 12), i) if h_vals[j] is not None]
+        h_surp = (hv - (sum(p3_h) / len(p3_h))) if (hv is not None and len(p3_h) >= 2) else None
+        c_surp = (cv - (sum(p3_c) / len(p3_c))) if (cv is not None and len(p3_c) >= 2) else None
+        h_z: Optional[float] = None
+        if hv is not None and len(p12_h) >= 4:
+            # Z-score of change in YoY vs trailing 12M YoY changes
+            diffs = [
+                h_vals[j] - h_vals[j - 1]
+                for j in range(max(1, i - 12), i)
+                if h_vals[j] is not None and h_vals[j - 1] is not None
+            ]
+            if i >= 1 and h_vals[i - 1] is not None and len(diffs) >= 4:
+                cur_diff = hv - h_vals[i - 1]
+                m_d, sd_d = mean_std(diffs)
+                if m_d is not None and sd_d and sd_d > 1e-6:
+                    h_z = (cur_diff - m_d) / sd_d
+
+        rows.append(
+            {
+                "date": d,
+                "headline_yoy": rnum(hv, 2),
+                "core_yoy": rnum(cv, 2),
+                "headline_mom": rnum(mv, 2),
+                "headline_ma3": rnum(h_ma3[i], 2),
+                "core_ma3": rnum(c_ma3[i], 2),
+                "headline_surp": rnum(h_surp, 2),
+                "core_surp": rnum(c_surp, 2),
+                "headline_z": rnum(h_z, 2),
+            }
+        )
+
+    valid_h = [r for r in rows if r["headline_yoy"] is not None]
+    latest = valid_h[-1] if valid_h else {}
+    prev = valid_h[-2] if len(valid_h) >= 2 else {}
+    valid_c = [r for r in rows if r["core_yoy"] is not None]
+    latest_c = valid_c[-1] if valid_c else {}
+
+    # Composite surprise metric: weight core & headline surprise vs prior 3-period trend
+    hs = latest.get("headline_surp")
+    cs = latest_c.get("core_surp")
+    if hs is not None and cs is not None:
+        comp_surp = 0.5 * hs + 0.5 * cs
+    else:
+        comp_surp = hs if hs is not None else cs
+
+    # If extra monthly indicator exists (Australia ABS/OECD monthly), factor it cleanly into display
+    sig = classify_surprise(comp_surp, mild_thresh=0.10, strong_thresh=0.25)
+
+    return {
+        "code": code,
+        "name": name,
+        "target": target,
+        "target_label": target_label,
+        "source": source,
+        "freq": freq,
+        "core_label": core_label,
+        "latest": {
+            "date": latest.get("date"),
+            "headline_yoy": latest.get("headline_yoy"),
+            "prev_headline_yoy": prev.get("headline_yoy"),
+            "core_yoy": latest_c.get("core_yoy"),
+            "core_date": latest_c.get("date"),
+            "headline_mom": latest.get("headline_mom"),
+            "headline_ma3": latest.get("headline_ma3"),
+            "core_ma3": latest_c.get("core_ma3"),
+            "headline_surp": hs,
+            "core_surp": cs,
+            "composite_surp": rnum(comp_surp, 2),
+            "headline_z": latest.get("headline_z"),
+            "vs_target": rnum(
+                (latest["headline_yoy"] - target) if latest.get("headline_yoy") is not None else None, 2
+            ),
+            "signal": sig,
+            "extra_monthly": extra_latest,
+        },
+        "rows": rows,
+    }
+
+
+def latest_pair(rows: List[Dict[str, Any]], key: str) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    valid = [r for r in rows if r.get(key) is not None]
+    if not valid:
+        return None, None
+    return valid[-1], (valid[-2] if len(valid) >= 2 else None)
+
+
+def build_dataset(
+    fred_raw: Dict[str, List[Tuple[str, float]]],
+    fred_transports: Dict[str, str],
+    nowcast_yoy: Dict[str, Dict[str, Optional[float]]],
+    nowcast_mom: Dict[str, Dict[str, Optional[float]]],
+    nowcast_as_of: str,
+    eurostat_data: Dict[str, Dict[str, Dict[str, float]]],
+    ons_data: Dict[str, Dict[str, float]],
+    jp_yoy_data: Dict[str, Dict[str, float]],
+    jp_mom_data: Dict[str, Dict[str, float]],
+    boc_data: Dict[str, Dict[str, float]],
+    rba_data: Dict[str, Dict[str, float]],
+    oecd_aus_monthly: Dict[str, Dict[str, float]],
+    source_status: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    # 1. Compute full monthly US metrics for every index-based FRED series
+    us_metrics: Dict[str, List[Dict[str, Any]]] = {}
+    index_keys = [
+        ("cpi", "CPIAUCSL"),
+        ("core_cpi", "CPILFESL"),
+        ("pce", "PCEPI"),
+        ("core_pce", "PCEPILFE"),
+        ("ppi", "PPIFIS"),
+        ("core_ppi", "PPIFES"),
+        ("goods", "CUSR0000SAC"),
+        ("core_goods", "CUSR0000SACL1E"),
+        ("services", "CUSR0000SAS"),
+        ("core_services", "CUSR0000SASLE"),
+        ("shelter", "CUSR0000SAH1"),
+        ("oer", "CUSR0000SEHC"),
+        ("rent", "CUSR0000SEHA"),
+        ("supercore", "CUSR0000SASL2RS"),
+    ]
+    for alias, sid in index_keys:
+        us_metrics[alias] = compute_index_metrics(fred_raw[sid])
+
+    # Build quick lookup maps by date
+    def by_d(alias: str) -> Dict[str, Dict[str, Any]]:
+        return {r["date"]: r for r in us_metrics[alias]}
+
+    m_cpi = by_d("cpi")
+    m_ccpi = by_d("core_cpi")
+    m_pce = by_d("pce")
+    m_cpce = by_d("core_pce")
+    m_ppi = by_d("ppi")
+    m_cppi = by_d("core_ppi")
+    m_goods = by_d("goods")
+    m_cgoods = by_d("core_goods")
+    m_svcs = by_d("services")
+    m_csvcs = by_d("core_services")
+    m_shlt = by_d("shelter")
+    m_oer = by_d("oer")
+    m_rent = by_d("rent")
+    m_sup = by_d("supercore")
+
+    f_maps = {sid: dict(rows) for sid, rows in fred_raw.items()}
+
+    # 2. Combined US Headline & Core series (monthly)
+    all_us_dates = sorted(
+        set(m_cpi.keys()) | set(m_pce.keys()) | set(m_ppi.keys()) | set(m_shlt.keys())
+    )
+    us_headline_core_rows: List[Dict[str, Any]] = []
+    us_components_rows: List[Dict[str, Any]] = []
+    us_shelter_rows: List[Dict[str, Any]] = []
+    us_underlying_rows: List[Dict[str, Any]] = []
+
+    dallas_1m_list = [f_maps["PCETRIM1M158SFRBDAL"].get(d) for d in all_us_dates]
+    cleve_trim_1m_list = [f_maps["TRMMEANCPIM158SFRBCLE"].get(d) for d in all_us_dates]
+    cleve_med_1m_list = [f_maps["MEDCPIM158SFRBCLE"].get(d) for d in all_us_dates]
+    dallas_1m_ma3 = rolling_mean(dallas_1m_list, 3)
+    cleve_trim_1m_ma3 = rolling_mean(cleve_trim_1m_list, 3)
+    cleve_med_1m_ma3 = rolling_mean(cleve_med_1m_list, 3)
+
+    for i, d in enumerate(all_us_dates):
+        us_headline_core_rows.append(
+            {
+                "date": d,
+                "cpi_yoy": m_cpi.get(d, {}).get("yoy"),
+                "cpi_mom": m_cpi.get(d, {}).get("mom"),
+                "cpi_saar3": m_cpi.get(d, {}).get("saar3"),
+                "cpi_saar6": m_cpi.get(d, {}).get("saar6"),
+                "core_cpi_yoy": m_ccpi.get(d, {}).get("yoy"),
+                "core_cpi_mom": m_ccpi.get(d, {}).get("mom"),
+                "core_cpi_saar3": m_ccpi.get(d, {}).get("saar3"),
+                "core_cpi_saar6": m_ccpi.get(d, {}).get("saar6"),
+                "pce_yoy": m_pce.get(d, {}).get("yoy"),
+                "pce_mom": m_pce.get(d, {}).get("mom"),
+                "pce_saar3": m_pce.get(d, {}).get("saar3"),
+                "pce_saar6": m_pce.get(d, {}).get("saar6"),
+                "core_pce_yoy": m_cpce.get(d, {}).get("yoy"),
+                "core_pce_mom": m_cpce.get(d, {}).get("mom"),
+                "core_pce_saar3": m_cpce.get(d, {}).get("saar3"),
+                "core_pce_saar6": m_cpce.get(d, {}).get("saar6"),
+                "ppi_yoy": m_ppi.get(d, {}).get("yoy"),
+                "ppi_mom": m_ppi.get(d, {}).get("mom"),
+                "ppi_saar3": m_ppi.get(d, {}).get("saar3"),
+                "core_ppi_yoy": m_cppi.get(d, {}).get("yoy"),
+                "core_ppi_mom": m_cppi.get(d, {}).get("mom"),
+                "core_ppi_saar3": m_cppi.get(d, {}).get("saar3"),
+            }
+        )
+        us_components_rows.append(
+            {
+                "date": d,
+                "goods_yoy": m_goods.get(d, {}).get("yoy"),
+                "goods_saar3": m_goods.get(d, {}).get("saar3"),
+                "core_goods_yoy": m_cgoods.get(d, {}).get("yoy"),
+                "core_goods_saar3": m_cgoods.get(d, {}).get("saar3"),
+                "core_goods_mom": m_cgoods.get(d, {}).get("mom"),
+                "services_yoy": m_svcs.get(d, {}).get("yoy"),
+                "services_saar3": m_svcs.get(d, {}).get("saar3"),
+                "core_services_yoy": m_csvcs.get(d, {}).get("yoy"),
+                "core_services_saar3": m_csvcs.get(d, {}).get("saar3"),
+                "core_services_mom": m_csvcs.get(d, {}).get("mom"),
+            }
+        )
+        us_shelter_rows.append(
+            {
+                "date": d,
+                "shelter_yoy": m_shlt.get(d, {}).get("yoy"),
+                "shelter_saar3": m_shlt.get(d, {}).get("saar3"),
+                "shelter_mom": m_shlt.get(d, {}).get("mom"),
+                "oer_yoy": m_oer.get(d, {}).get("yoy"),
+                "oer_saar3": m_oer.get(d, {}).get("saar3"),
+                "rent_yoy": m_rent.get(d, {}).get("yoy"),
+                "rent_saar3": m_rent.get(d, {}).get("saar3"),
+                "supercore_yoy": m_sup.get(d, {}).get("yoy"),
+                "supercore_saar3": m_sup.get(d, {}).get("saar3"),
+                "supercore_mom": m_sup.get(d, {}).get("mom"),
+            }
+        )
+        us_underlying_rows.append(
+            {
+                "date": d,
+                "dallas_trim_pce_12m": rnum(f_maps["PCETRIM12M159SFRBDAL"].get(d), 2),
+                "dallas_trim_pce_1m": rnum(f_maps["PCETRIM1M158SFRBDAL"].get(d), 2),
+                "dallas_trim_pce_ma3": rnum(dallas_1m_ma3[i], 2),
+                "cleve_trim_cpi_yoy": rnum(f_maps["TRMMEANCPIM159SFRBCLE"].get(d), 2),
+                "cleve_trim_cpi_1m": rnum(f_maps["TRMMEANCPIM158SFRBCLE"].get(d), 2),
+                "cleve_trim_cpi_ma3": rnum(cleve_trim_1m_ma3[i], 2),
+                "cleve_med_cpi_yoy": rnum(f_maps["MEDCPIM159SFRBCLE"].get(d), 2),
+                "cleve_med_cpi_1m": rnum(f_maps["MEDCPIM158SFRBCLE"].get(d), 2),
+                "cleve_med_cpi_ma3": rnum(cleve_med_1m_ma3[i], 2),
+                "atlanta_sticky_core": rnum(f_maps["CORESTICKM159SFRBATL"].get(d), 2),
+            }
+        )
+
+    # 3. Inflation Expectations (monthly aggregated daily breakevens + UMich)
+    exp_monthly_t5yie: Dict[str, List[float]] = {}
+    exp_monthly_t5yifr: Dict[str, List[float]] = {}
+    for d, v in fred_raw["T5YIE"]:
+        exp_monthly_t5yie.setdefault(d[:7] + "-01", []).append(v)
+    for d, v in fred_raw["T5YIFR"]:
+        exp_monthly_t5yifr.setdefault(d[:7] + "-01", []).append(v)
+
+    exp_dates = sorted(
+        set(exp_monthly_t5yie.keys()) | set(exp_monthly_t5yifr.keys()) | set(f_maps["MICH"].keys())
+    )
+    us_expectations_rows = []
+    for d in exp_dates:
+        v5 = exp_monthly_t5yie.get(d)
+        v55 = exp_monthly_t5yifr.get(d)
+        us_expectations_rows.append(
+            {
+                "date": d,
+                "t5yie": rnum(sum(v5) / len(v5), 2) if v5 else None,
+                "t5yifr": rnum(sum(v55) / len(v55), 2) if v55 else None,
+                "mich": rnum(f_maps["MICH"].get(d), 2),
+            }
+        )
+    latest_t5yie = fred_raw["T5YIE"][-1] if fred_raw["T5YIE"] else (None, None)
+    latest_t5yifr = fred_raw["T5YIFR"][-1] if fred_raw["T5YIFR"] else (None, None)
+
+    # 4. US Surprise Series (Actual minus Pre-Release Cleveland Fed Nowcast)
+    nc_dates = sorted(set(nowcast_yoy.keys()) | set(nowcast_mom.keys()))
+    us_surprises_rows: List[Dict[str, Any]] = []
+    upcoming_nowcasts: List[Dict[str, Any]] = []
+
+    cpi_mom_s_list: List[Optional[float]] = []
+    ccpi_mom_s_list: List[Optional[float]] = []
+    pce_mom_s_list: List[Optional[float]] = []
+    cpce_mom_s_list: List[Optional[float]] = []
+
+    released_nc_dates: List[str] = []
+    for d in nc_dates:
+        ry = nowcast_yoy.get(d, {})
+        rm = nowcast_mom.get(d, {})
+        has_any_actual = any(
+            ry.get(k) is not None or rm.get(k) is not None
+            for k in ("cpi_act", "core_cpi_act", "pce_act", "core_pce_act")
+        )
+        if not has_any_actual:
+            if any(ry.get(k) is not None for k in ("cpi_nc", "core_cpi_nc", "pce_nc", "core_pce_nc")):
+                upcoming_nowcasts.append(
+                    {
+                        "date": d,
+                        "cpi_yoy_nc": rnum(ry.get("cpi_nc"), 2),
+                        "core_cpi_yoy_nc": rnum(ry.get("core_cpi_nc"), 2),
+                        "pce_yoy_nc": rnum(ry.get("pce_nc"), 2),
+                        "core_pce_yoy_nc": rnum(ry.get("core_pce_nc"), 2),
+                        "cpi_mom_nc": rnum(rm.get("cpi_nc"), 2),
+                        "core_cpi_mom_nc": rnum(rm.get("core_cpi_nc"), 2),
+                        "pce_mom_nc": rnum(rm.get("pce_nc"), 2),
+                        "core_pce_mom_nc": rnum(rm.get("core_pce_nc"), 2),
+                    }
+                )
+            continue
+        released_nc_dates.append(d)
+        cpi_mom_s_list.append(rm.get("cpi_surp"))
+        ccpi_mom_s_list.append(rm.get("core_cpi_surp"))
+        pce_mom_s_list.append(rm.get("pce_surp"))
+        cpce_mom_s_list.append(rm.get("core_pce_surp"))
+
+    cpi_ms_ma3 = rolling_mean(cpi_mom_s_list, 3)
+    ccpi_ms_ma3 = rolling_mean(ccpi_mom_s_list, 3)
+    pce_ms_ma3 = rolling_mean(pce_mom_s_list, 3)
+    cpce_ms_ma3 = rolling_mean(cpce_mom_s_list, 3)
+
+    for i, d in enumerate(released_nc_dates):
+        ry = nowcast_yoy.get(d, {})
+        rm = nowcast_mom.get(d, {})
+        us_surprises_rows.append(
+            {
+                "date": d,
+                "cpi_yoy_surp": rnum(ry.get("cpi_surp"), 2),
+                "core_cpi_yoy_surp": rnum(ry.get("core_cpi_surp"), 2),
+                "pce_yoy_surp": rnum(ry.get("pce_surp"), 2),
+                "core_pce_yoy_surp": rnum(ry.get("core_pce_surp"), 2),
+                "cpi_mom_surp": rnum(rm.get("cpi_surp"), 2),
+                "core_cpi_mom_surp": rnum(rm.get("core_cpi_surp"), 2),
+                "pce_mom_surp": rnum(rm.get("pce_surp"), 2),
+                "core_pce_mom_surp": rnum(rm.get("core_pce_surp"), 2),
+                "cpi_mom_surp_ma3": rnum(cpi_ms_ma3[i], 2),
+                "core_cpi_mom_surp_ma3": rnum(ccpi_ms_ma3[i], 2),
+                "pce_mom_surp_ma3": rnum(pce_ms_ma3[i], 2),
+                "core_pce_mom_surp_ma3": rnum(cpce_ms_ma3[i], 2),
+                "cpi_yoy_nc": rnum(ry.get("cpi_nc"), 2),
+                "core_cpi_yoy_nc": rnum(ry.get("core_cpi_nc"), 2),
+                "pce_yoy_nc": rnum(ry.get("pce_nc"), 2),
+                "core_pce_yoy_nc": rnum(ry.get("core_pce_nc"), 2),
+                "cpi_mom_nc": rnum(rm.get("cpi_nc"), 2),
+                "core_cpi_mom_nc": rnum(rm.get("core_cpi_nc"), 2),
+                "pce_mom_nc": rnum(rm.get("pce_nc"), 2),
+                "core_pce_mom_nc": rnum(rm.get("core_pce_nc"), 2),
+            }
+        )
+
+    latest_surp_map = {r["date"]: r for r in us_surprises_rows}
+
+    # 5. Build US Surprise & Momentum Scorecard (all requested US inflation measures)
+    def build_us_scorecard_row(
+        key: str,
+        label: str,
+        category: str,
+        rows: List[Dict[str, Any]],
+        nc_prefix: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        cur, prev = latest_pair(rows, "yoy")
+        if not cur:
+            return {"key": key, "label": label, "category": category}
+        d = cur["date"]
+        nc_row = latest_surp_map.get(d, {}) if nc_prefix else {}
+        nc_mom_surp = nc_row.get(f"{nc_prefix}_mom_surp") if nc_prefix else None
+        nc_yoy_surp = nc_row.get(f"{nc_prefix}_yoy_surp") if nc_prefix else None
+        nc_mom_est = nc_row.get(f"{nc_prefix}_mom_nc") if nc_prefix else None
+
+        if nc_mom_surp is not None:
+            sig = classify_surprise(nc_mom_surp, mild_thresh=0.03, strong_thresh=0.07)
+            surp_basis = "vs Cleve Fed Nowcast (MoM)"
+            surp_val = nc_mom_surp
+        else:
+            # Trend surprise: MoM vs trailing 6M avg MoM
+            surp_val = cur.get("mom_vs_6m")
+            sig = classify_surprise(surp_val, mild_thresh=0.05, strong_thresh=0.12)
+            surp_basis = "vs 6M Avg MoM"
+
+        return {
+            "key": key,
+            "label": label,
+            "category": category,
+            "date": d,
+            "yoy": cur.get("yoy"),
+            "prev_yoy": prev.get("yoy") if prev else None,
+            "mom": cur.get("mom"),
+            "saar3": cur.get("saar3"),
+            "saar6": cur.get("saar6"),
+            "mom_ma3": cur.get("mom_ma3"),
+            "mom_vs_6m": cur.get("mom_vs_6m"),
+            "mom_z": cur.get("mom_z"),
+            "momentum_gap": cur.get("momentum_gap"),
+            "nc_mom_est": nc_mom_est,
+            "nc_mom_surp": nc_mom_surp,
+            "nc_yoy_surp": nc_yoy_surp,
+            "surp_val": surp_val,
+            "surp_basis": surp_basis,
+            "signal": sig,
+        }
+
+    def build_rate_scorecard_row(
+        key: str,
+        label: str,
+        category: str,
+        yoy_sid: str,
+        m1_sid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        yoy_obs = fred_raw[yoy_sid]
+        if not yoy_obs:
+            return {"key": key, "label": label, "category": category}
+        d, cur_yoy = yoy_obs[-1]
+        prev_yoy = yoy_obs[-2][1] if len(yoy_obs) >= 2 else None
+        p3 = [v for _, v in yoy_obs[-4:-1]]
+        yoy_surp = (cur_yoy - (sum(p3) / len(p3))) if p3 else None
+
+        m1_val = None
+        m1_ma3 = None
+        m1_ma6 = None
+        if m1_sid and fred_raw.get(m1_sid):
+            m1_map = dict(fred_raw[m1_sid])
+            m1_val = m1_map.get(d)
+            m1_vals = [v for _, v in fred_raw[m1_sid]]
+            if len(m1_vals) >= 3:
+                m1_ma3 = sum(m1_vals[-3:]) / 3.0
+            if len(m1_vals) >= 6:
+                m1_ma6 = sum(m1_vals[-6:]) / 6.0
+
+        # If 1M annualized is available, compare 3M avg of 1M ann against 12M YoY for momentum
+        mom_gap = (m1_ma3 - cur_yoy) if (m1_ma3 is not None) else yoy_surp
+        basis = "3M Ann vs 12M YoY" if m1_ma3 is not None else "vs Prior 3M Avg YoY"
+        sig = classify_surprise(
+            mom_gap,
+            mild_thresh=0.15 if m1_ma3 is not None else 0.08,
+            strong_thresh=0.40 if m1_ma3 is not None else 0.20,
+        )
+        return {
+            "key": key,
+            "label": label,
+            "category": category,
+            "date": d,
+            "yoy": rnum(cur_yoy, 2),
+            "prev_yoy": rnum(prev_yoy, 2),
+            "mom": rnum(m1_val / 12.0, 2) if m1_val is not None else None,
+            "saar3": rnum(m1_ma3, 2),
+            "saar6": rnum(m1_ma6, 2),
+            "mom_ma3": rnum(m1_val, 2) if m1_val is not None else None,
+            "mom_vs_6m": rnum(yoy_surp, 2),
+            "mom_z": None,
+            "momentum_gap": rnum(mom_gap, 2),
+            "nc_mom_est": None,
+            "nc_mom_surp": None,
+            "nc_yoy_surp": None,
+            "surp_val": rnum(mom_gap, 2),
+            "surp_basis": basis,
+            "signal": sig,
+            "is_rate_only": True,
+        }
+
+    us_scorecard = [
+        build_us_scorecard_row("cpi", "Headline CPI", "Headline & Core", us_metrics["cpi"], "cpi"),
+        build_us_scorecard_row("core_cpi", "Core CPI", "Headline & Core", us_metrics["core_cpi"], "core_cpi"),
+        build_us_scorecard_row("pce", "Headline PCE", "Headline & Core", us_metrics["pce"], "pce"),
+        build_us_scorecard_row("core_pce", "Core PCE (Fed Target)", "Headline & Core", us_metrics["core_pce"], "core_pce"),
+        build_us_scorecard_row("ppi", "Headline PPI Final Demand", "Producer Prices", us_metrics["ppi"]),
+        build_us_scorecard_row("core_ppi", "Core PPI Final Demand", "Producer Prices", us_metrics["core_ppi"]),
+        build_us_scorecard_row("core_goods", "Core Goods CPI", "Decomposition", us_metrics["core_goods"]),
+        build_us_scorecard_row("core_services", "Core Services CPI", "Decomposition", us_metrics["core_services"]),
+        build_us_scorecard_row("shelter", "Shelter CPI", "Decomposition", us_metrics["shelter"]),
+        build_us_scorecard_row("supercore", "Services ex-Shelter (Supercore)", "Decomposition", us_metrics["supercore"]),
+        build_rate_scorecard_row(
+            "dallas_trim_pce", "Dallas Fed Trimmed Mean PCE", "Underlying",
+            "PCETRIM12M159SFRBDAL", "PCETRIM1M158SFRBDAL",
+        ),
+        build_rate_scorecard_row(
+            "cleve_trim_cpi", "Cleveland Fed 16% Trimmed CPI", "Underlying",
+            "TRMMEANCPIM159SFRBCLE", "TRMMEANCPIM158SFRBCLE",
+        ),
+        build_rate_scorecard_row(
+            "cleve_med_cpi", "Cleveland Fed Median CPI", "Underlying",
+            "MEDCPIM159SFRBCLE", "MEDCPIM158SFRBCLE",
+        ),
+        build_rate_scorecard_row(
+            "atlanta_sticky", "Atlanta Fed Core Sticky CPI", "Underlying",
+            "CORESTICKM159SFRBATL", None,
+        ),
+    ]
+
+    # 6. Global G6 Countries (High-Level)
+    # US high-level entry
+    us_hl_yoy = {r["date"]: r["yoy"] for r in us_metrics["cpi"] if r["yoy"] is not None}
+    us_core_yoy = {r["date"]: r["yoy"] for r in us_metrics["core_cpi"] if r["yoy"] is not None}
+    us_hl_mom = {r["date"]: r["mom"] for r in us_metrics["cpi"] if r["mom"] is not None}
+
+    # Eurozone (Eurostat prc_hicp_minr)
+    ea_hl_yoy = eurostat_data.get("TOTAL", {}).get("RCH_A", {})
+    ea_core_yoy = eurostat_data.get("TOT_X_NRG_FOOD", {}).get("RCH_A", {})
+    ea_hl_mom = eurostat_data.get("TOTAL", {}).get("RCH_M", {})
+
+    # UK (ONS mm23)
+    uk_hl_yoy = ons_data.get("d7g7", {})
+    uk_core_yoy = ons_data.get("dko8", {})
+    uk_hl_mom = ons_data.get("d7oe", {})
+
+    # Japan (SBJ / e-Stat 2025-base)
+    jp_hl_yoy = jp_yoy_data.get("headline", {})
+    jp_core_yoy = jp_yoy_data.get("core_ex_fresh", {})
+    jp_hl_mom = jp_mom_data.get("headline_sa", {})
+    jp_core_core_yoy = jp_yoy_data.get("core_core", {})
+    jp_cc_latest = sorted(jp_core_core_yoy.items())[-1] if jp_core_core_yoy else None
+
+    # Canada (Bank of Canada Valet)
+    ca_hl_yoy = boc_data.get("STATIC_TOTALCPICHANGE", {})
+    ca_core_yoy = boc_data.get("CPI_TRIM", {})
+    ca_idx_items = sorted(boc_data.get("V41690973", {}).items())
+    ca_hl_mom: Dict[str, float] = {}
+    for idx_i in range(1, len(ca_idx_items)):
+        d_cur, v_cur = ca_idx_items[idx_i]
+        _, v_prev = ca_idx_items[idx_i - 1]
+        if v_prev > 0:
+            ca_hl_mom[d_cur] = ((v_cur / v_prev) - 1.0) * 100.0
+    ca_med_latest = sorted(boc_data.get("CPI_MEDIAN", {}).items())[-1] if boc_data.get("CPI_MEDIAN") else None
+
+    # Australia (RBA Table G1 Quarterly + OECD/ABS Monthly latest indicator)
+    au_hl_yoy = rba_data.get("GCPIAGYP", {})
+    au_core_yoy = rba_data.get("GCPIOCPMTMYP", {})
+    au_qoq_sa = rba_data.get("GCPIAGSAQP", {})
+    au_m_hl_items = sorted(oecd_aus_monthly.get("headline", {}).items())
+    au_m_core_items = sorted(oecd_aus_monthly.get("core", {}).items())
+    au_extra_monthly = None
+    if au_m_hl_items:
+        m_date, m_hl = au_m_hl_items[-1]
+        m_core = oecd_aus_monthly.get("core", {}).get(m_date)
+        p3_m = [v for _, v in au_m_hl_items[-4:-1]]
+        m_surp = (m_hl - (sum(p3_m) / len(p3_m))) if p3_m else None
+        au_extra_monthly = {
+            "date": m_date,
+            "headline_yoy": rnum(m_hl, 2),
+            "core_yoy": rnum(m_core, 2) if m_core is not None else None,
+            "surp_vs_3m": rnum(m_surp, 2),
+            "signal": classify_surprise(m_surp, mild_thresh=0.15, strong_thresh=0.35),
+        }
+
+    g6_countries = {
+        "US": build_country_series(
+            "US", "United States", 2.0, "Fed 2.0%", "FRED / BLS", "Monthly",
+            us_hl_yoy, us_core_yoy, us_hl_mom, core_label="Core CPI",
+        ),
+        "EA": build_country_series(
+            "EA", "Eurozone", 2.0, "ECB 2.0%", "Eurostat (HICP)", "Monthly",
+            ea_hl_yoy, ea_core_yoy, ea_hl_mom, core_label="Core HICP",
+        ),
+        "UK": build_country_series(
+            "UK", "United Kingdom", 2.0, "BoE 2.0%", "UK ONS (MM23)", "Monthly",
+            uk_hl_yoy, uk_core_yoy, uk_hl_mom, core_label="Core CPI",
+        ),
+        "JP": build_country_series(
+            "JP", "Japan", 2.0, "BoJ 2.0%", "SBJ / e-Stat (2025-Base)", "Monthly",
+            jp_hl_yoy, jp_core_yoy, jp_hl_mom, core_label="Core (ex-Fresh Food)",
+            extra_latest={
+                "label": "Core-Core (ex-Fresh Food & Energy)",
+                "date": jp_cc_latest[0],
+                "value": rnum(jp_cc_latest[1], 2),
+            } if jp_cc_latest else None,
+        ),
+        "CA": build_country_series(
+            "CA", "Canada", 2.0, "BoC 2.0% (1–3%)", "Bank of Canada (Valet)", "Monthly",
+            ca_hl_yoy, ca_core_yoy, ca_hl_mom, core_label="CPI-Trim",
+            extra_latest={
+                "label": "CPI-Median",
+                "date": ca_med_latest[0],
+                "value": rnum(ca_med_latest[1], 2),
+            } if ca_med_latest else None,
+        ),
+        "AU": build_country_series(
+            "AU", "Australia", 2.5, "RBA 2–3% (Mid 2.5%)", "RBA Table G1 + ABS/OECD Monthly", "Quarterly (+ Monthly)",
+            au_hl_yoy, au_core_yoy, au_qoq_sa, core_label="RBA Trimmed Mean",
+            extra_latest=au_extra_monthly,
+        ),
+    }
+
+    # Override US G6 surprise badge with Cleveland Fed Nowcast surprise if available so US is consistent across tabs
+    us_cpi_sc = us_scorecard[0]
+    us_ccpi_sc = us_scorecard[1]
+    if us_cpi_sc.get("nc_yoy_surp") is not None:
+        g6_countries["US"]["latest"]["nowcast_yoy_surp"] = us_cpi_sc["nc_yoy_surp"]
+        g6_countries["US"]["latest"]["nowcast_core_yoy_surp"] = us_ccpi_sc.get("nc_yoy_surp")
+        g6_countries["US"]["latest"]["nowcast_mom_surp"] = us_cpi_sc.get("nc_mom_surp")
+        g6_countries["US"]["latest"]["signal"] = us_cpi_sc["signal"]
+
+    # Build aligned G6 multi-country comparison series (monthly grid; AU quarterly forward-filled or plotted on its dates)
+    g6_all_dates = sorted(
+        set(us_hl_yoy.keys())
+        | set(ea_hl_yoy.keys())
+        | set(uk_hl_yoy.keys())
+        | set(jp_hl_yoy.keys())
+        | set(ca_hl_yoy.keys())
+        | set(au_hl_yoy.keys())
+    )
+    g6_headline_compare = []
+    g6_core_compare = []
+    for d in g6_all_dates:
+        g6_headline_compare.append(
+            {
+                "date": d,
+                "US": rnum(us_hl_yoy.get(d), 2),
+                "EA": rnum(ea_hl_yoy.get(d), 2),
+                "UK": rnum(uk_hl_yoy.get(d), 2),
+                "JP": rnum(jp_hl_yoy.get(d), 2),
+                "CA": rnum(ca_hl_yoy.get(d), 2),
+                "AU": rnum(au_hl_yoy.get(d), 2),
+            }
+        )
+        g6_core_compare.append(
+            {
+                "date": d,
+                "US": rnum(us_core_yoy.get(d), 2),
+                "EA": rnum(ea_core_yoy.get(d), 2),
+                "UK": rnum(uk_core_yoy.get(d), 2),
+                "JP": rnum(jp_core_yoy.get(d), 2),
+                "CA": rnum(ca_core_yoy.get(d), 2),
+                "AU": rnum(au_core_yoy.get(d), 2),
+            }
+        )
+
+    # Count G6 surprise pulse
+    pulse = {"upside": 0, "downside": 0, "inline": 0}
+    for c_obj in g6_countries.values():
+        code_sig = c_obj["latest"]["signal"]["code"]
+        if code_sig in ("upside", "mild_upside"):
+            pulse["upside"] += 1
+        elif code_sig in ("downside", "mild_downside"):
+            pulse["downside"] += 1
+        else:
+            pulse["inline"] += 1
+
+    us_pulse = {"upside": 0, "downside": 0, "inline": 0}
+    for row in us_scorecard:
+        sc = row.get("signal", {}).get("code", "na")
+        if sc in ("upside", "mild_upside"):
+            us_pulse["upside"] += 1
+        elif sc in ("downside", "mild_downside"):
+            us_pulse["downside"] += 1
+        else:
+            us_pulse["inline"] += 1
+
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    now_hkt = now_utc + dt.timedelta(hours=8)
+
+    recessions = extract_recession_spans(fred_raw["USREC"])
+
+    # Summary object for top KPI cards & email digest
+    sc_by_key = {r["key"]: r for r in us_scorecard}
+    summary = {
+        "us_cpi": sc_by_key["cpi"],
+        "us_core_cpi": sc_by_key["core_cpi"],
+        "us_pce": sc_by_key["pce"],
+        "us_core_pce": sc_by_key["core_pce"],
+        "us_ppi": sc_by_key["ppi"],
+        "us_core_ppi": sc_by_key["core_ppi"],
+        "us_core_goods": sc_by_key["core_goods"],
+        "us_core_services": sc_by_key["core_services"],
+        "us_shelter": sc_by_key["shelter"],
+        "us_supercore": sc_by_key["supercore"],
+        "us_dallas_trim": sc_by_key["dallas_trim_pce"],
+        "us_cleve_trim": sc_by_key["cleve_trim_cpi"],
+        "us_cleve_med": sc_by_key["cleve_med_cpi"],
+        "us_atlanta_sticky": sc_by_key["atlanta_sticky"],
+        "expectations": {
+            "t5yie_date": latest_t5yie[0],
+            "t5yie": rnum(latest_t5yie[1], 2),
+            "t5yifr_date": latest_t5yifr[0],
+            "t5yifr": rnum(latest_t5yifr[1], 2),
+            "mich_date": fred_raw["MICH"][-1][0] if fred_raw["MICH"] else None,
+            "mich": rnum(fred_raw["MICH"][-1][1], 1) if fred_raw["MICH"] else None,
+        },
+        "upcoming_nowcasts": upcoming_nowcasts,
+        "nowcast_as_of": nowcast_as_of,
+        "us_pulse": us_pulse,
+        "g6_pulse": pulse,
+    }
+
+    return {
+        "meta": {
+            "title": "US & Global Inflation Monitor",
+            "generated_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "generated_at_hkt": now_hkt.strftime("%Y-%m-%d %H:%M HKT"),
+            "start_date": START_DATE,
+            "dashboard_url": DASHBOARD_URL,
+            "sources": source_status,
+            "fred_series": {
+                sid: {
+                    **meta,
+                    "count": len(fred_raw[sid]),
+                    "first_date": fred_raw[sid][0][0] if fred_raw[sid] else None,
+                    "last_date": fred_raw[sid][-1][0] if fred_raw[sid] else None,
+                    "transport": fred_transports.get(sid, "unknown"),
+                }
+                for sid, meta in FRED_SERIES.items()
+            },
+        },
+        "summary": summary,
+        "recessions": recessions,
+        "us_scorecard": us_scorecard,
+        "series": {
+            "us_headline_core": us_headline_core_rows,
+            "us_components": us_components_rows,
+            "us_shelter": us_shelter_rows,
+            "us_underlying": us_underlying_rows,
+            "us_expectations": us_expectations_rows,
+            "us_surprises": us_surprises_rows,
+            "g6_headline": g6_headline_compare,
+            "g6_core": g6_core_compare,
+        },
+        "g6": g6_countries,
+    }
+
+
+def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
+    """Build a crisp, Gmail-safe inline-CSS weekly HTML summary email."""
+    m = dataset["meta"]
+    s = dataset["summary"]
+    us_sc = dataset["us_scorecard"]
+    g6 = dataset["g6"]
+
+    def fmt(v: Optional[float], dec: int = 2, suffix: str = "%", signed: bool = False) -> str:
+        if v is None:
+            return "—"
+        sign = "+" if (signed and v > 0) else ""
+        return f"{sign}{v:.{dec}f}{suffix}"
+
+    def fmt_d(iso: Optional[str]) -> str:
+        if not iso:
+            return "—"
+        try:
+            y, mo, _ = iso.split("-")
+            months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            return f"{months[int(mo)-1]} {y}"
+        except Exception:
+            return iso
+
+    def badge_style(pill: str) -> str:
+        styles = {
+            "pill-alert": "background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;",
+            "pill-warn": "background:#fef3c7;color:#b45309;border:1px solid #fcd34d;",
+            "pill-ok": "background:#d1fae5;color:#047857;border:1px solid #6ee7b7;",
+            "pill-cool": "background:#e0f2fe;color:#0369a1;border:1px solid #7dd3fc;",
+            "pill-neutral": "background:#f1f5f9;color:#475569;border:1px solid #cbd5e1;",
+        }
+        return (
+            "display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;"
+            "font-weight:700;white-space:nowrap;" + styles.get(pill, styles["pill-neutral"])
+        )
+
+    us_up = s["us_pulse"]["upside"]
+    us_dn = s["us_pulse"]["downside"]
+    g6_up = s["g6_pulse"]["upside"]
+    g6_dn = s["g6_pulse"]["downside"]
+    us_tone = "Upside-Leaning" if us_up > us_dn else ("Downside-Leaning" if us_dn > us_up else "Balanced / Mixed")
+    g6_tone = "Upside-Leaning" if g6_up > g6_dn else ("Downside-Leaning" if g6_dn > g6_up else "Balanced / Mixed")
+
+    # US rows HTML
+    us_rows_html = []
+    for i, r in enumerate(us_sc):
+        bg = "#ffffff" if i % 2 == 0 else "#f8fafc"
+        sig = r.get("signal", {"label": "N/A", "pill": "pill-neutral"})
+        surp_txt = fmt(r.get("surp_val"), 2, " pp", signed=True)
+        basis_txt = html_lib.escape(r.get("surp_basis", ""))
+        us_rows_html.append(
+            f'<tr style="background:{bg};">'
+            f'<td style="padding:7px 10px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#0f172a;">{html_lib.escape(r["label"])}</td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;color:#64748b;text-align:center;">{fmt_d(r.get("date"))}</td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:700;color:#0f172a;">{fmt(r.get("yoy"))}</td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#334155;">{fmt(r.get("mom"), 2, "%", signed=True)}</td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#334155;">{fmt(r.get("saar3"))}</td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#334155;">{surp_txt}<div style="font-size:10px;color:#64748b;">{basis_txt}</div></td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:center;"><span style="{badge_style(sig["pill"])}">{html_lib.escape(sig["label"])}</span></td>'
+            f"</tr>"
+        )
+
+    # Nowcast block
+    nc_items = []
+    for nc in s.get("upcoming_nowcasts", [])[:2]:
+        nc_items.append(
+            f'<td style="padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">'
+            f'<div style="font-size:11px;font-weight:700;color:#0284c7;text-transform:uppercase;">Cleveland Fed Nowcast — {fmt_d(nc["date"])}</div>'
+            f'<div style="margin-top:4px;font-size:13px;color:#0f172a;">'
+            f'CPI: <b>{fmt(nc["cpi_yoy_nc"])}</b> YoY ({fmt(nc["cpi_mom_nc"], 2, "%", True)} MoM) &nbsp;|&nbsp; '
+            f'Core CPI: <b>{fmt(nc["core_cpi_yoy_nc"])}</b> YoY ({fmt(nc["core_cpi_mom_nc"], 2, "%", True)} MoM)<br>'
+            f'PCE: <b>{fmt(nc["pce_yoy_nc"])}</b> YoY ({fmt(nc["pce_mom_nc"], 2, "%", True)} MoM) &nbsp;|&nbsp; '
+            f'Core PCE: <b>{fmt(nc["core_pce_yoy_nc"])}</b> YoY ({fmt(nc["core_pce_mom_nc"], 2, "%", True)} MoM)'
+            f"</div></td>"
+        )
+
+    # G6 rows HTML
+    g6_rows_html = []
+    for idx, code in enumerate(["US", "EA", "UK", "JP", "CA", "AU"]):
+        c = g6[code]
+        lat = c["latest"]
+        bg = "#ffffff" if idx % 2 == 0 else "#f8fafc"
+        sig = lat["signal"]
+        extra_note = ""
+        if code == "AU" and lat.get("extra_monthly"):
+            em = lat["extra_monthly"]
+            extra_note = f'<div style="font-size:10px;color:#0369a1;">ABS/OECD Monthly ({fmt_d(em["date"])}): {fmt(em["headline_yoy"])} HL / {fmt(em["core_yoy"])} Core</div>'
+        elif code == "JP" and lat.get("extra_monthly"):
+            em = lat["extra_monthly"]
+            extra_note = f'<div style="font-size:10px;color:#64748b;">Core-Core: {fmt(em.get("value"))}</div>'
+        elif code == "CA" and lat.get("extra_monthly"):
+            em = lat["extra_monthly"]
+            extra_note = f'<div style="font-size:10px;color:#64748b;">CPI-Median: {fmt(em.get("value"))}</div>'
+        surp_num = lat.get("nowcast_yoy_surp") if code == "US" and lat.get("nowcast_yoy_surp") is not None else lat.get("composite_surp")
+        surp_lbl = "vs Cleve Nowcast" if (code == "US" and lat.get("nowcast_yoy_surp") is not None) else "vs Prior 3P Avg"
+        g6_rows_html.append(
+            f'<tr style="background:{bg};">'
+            f'<td style="padding:7px 10px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0f172a;">{html_lib.escape(c["name"])}<div style="font-size:10px;font-weight:400;color:#64748b;">{html_lib.escape(c["target_label"])}</div></td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:center;color:#64748b;white-space:nowrap;">{fmt_d(lat.get("date"))}</td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:700;color:#0f172a;">{fmt(lat.get("headline_yoy"))}{extra_note}</td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#334155;">{fmt(lat.get("core_yoy"))}<div style="font-size:10px;color:#64748b;">{html_lib.escape(c["core_label"])}</div></td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#334155;">{fmt(lat.get("headline_mom"), 2, "%", signed=True)}</td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#334155;">{fmt(surp_num, 2, " pp", signed=True)}<div style="font-size:10px;color:#64748b;">{surp_lbl}</div></td>'
+            f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:center;"><span style="{badge_style(sig["pill"])}">{html_lib.escape(sig["label"])}</span></td>'
+            f"</tr>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Weekly US &amp; Global Inflation Monitor</title></head>
+<body style="margin:0;padding:0;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f1f5f9;padding:20px 10px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="760" cellspacing="0" cellpadding="0" style="max-width:760px;width:100%;background:#ffffff;border-radius:12px;border:1px solid #cbd5e1;overflow:hidden;">
+          <tr>
+            <td style="background:#0f172a;padding:22px 26px;color:#ffffff;">
+              <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#38bdf8;font-weight:700;">Weekly Macro Inflation Briefing</div>
+              <h1 style="margin:6px 0 4px;font-size:22px;font-weight:700;color:#ffffff;">US &amp; Global Inflation Monitor</h1>
+              <div style="font-size:12px;color:#94a3b8;">Refreshed {html_lib.escape(m["generated_at_hkt"])} ({html_lib.escape(m["generated_at_utc"])})</div>
+              <div style="margin-top:12px;">
+                <a href="{html_lib.escape(m["dashboard_url"])}" style="display:inline-block;background:#0284c7;color:#ffffff;text-decoration:none;font-size:12px;font-weight:700;padding:8px 14px;border-radius:6px;">Open Interactive Dashboard &rarr;</a>
+              </div>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:18px 26px 8px;">
+              <table role="presentation" width="100%" cellspacing="8" cellpadding="0">
+                <tr>
+                  <td width="33%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;">
+                    <div style="font-size:11px;color:#64748b;font-weight:700;text-transform:uppercase;">US Surprise Pulse</div>
+                    <div style="font-size:17px;font-weight:700;color:#0f172a;margin-top:3px;">{us_tone}</div>
+                    <div style="font-size:12px;color:#475569;margin-top:2px;">{us_up} Upside · {us_dn} Downside · {s["us_pulse"]["inline"]} In-Line</div>
+                  </td>
+                  <td width="33%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;">
+                    <div style="font-size:11px;color:#64748b;font-weight:700;text-transform:uppercase;">Global G6 Pulse</div>
+                    <div style="font-size:17px;font-weight:700;color:#0f172a;margin-top:3px;">{g6_tone}</div>
+                    <div style="font-size:12px;color:#475569;margin-top:2px;">{g6_up} Upside · {g6_dn} Downside · {s["g6_pulse"]["inline"]} In-Line</div>
+                  </td>
+                  <td width="33%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;">
+                    <div style="font-size:11px;color:#64748b;font-weight:700;text-transform:uppercase;">Market Expectations</div>
+                    <div style="font-size:17px;font-weight:700;color:#0f172a;margin-top:3px;">5Y5Y {fmt(s["expectations"]["t5yifr"])}</div>
+                    <div style="font-size:12px;color:#475569;margin-top:2px;">5Y BEI: {fmt(s["expectations"]["t5yie"])} · UMich 1Y: {fmt(s["expectations"]["mich"], 1)}</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:10px 26px;">
+              <h2 style="margin:0 0 10px;font-size:15px;color:#0f172a;border-bottom:2px solid #0284c7;padding-bottom:5px;">1. US Inflation Breakdown &amp; Surprise Scorecard</h2>
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:12px;border:1px solid #e2e8f0;">
+                <thead>
+                  <tr style="background:#f1f5f9;color:#475569;text-transform:uppercase;font-size:10px;letter-spacing:0.04em;">
+                    <th style="padding:8px 10px;text-align:left;border-bottom:1px solid #cbd5e1;">Measure</th>
+                    <th style="padding:8px 6px;text-align:center;border-bottom:1px solid #cbd5e1;">Period</th>
+                    <th style="padding:8px 6px;text-align:right;border-bottom:1px solid #cbd5e1;">YoY %</th>
+                    <th style="padding:8px 6px;text-align:right;border-bottom:1px solid #cbd5e1;">MoM %</th>
+                    <th style="padding:8px 6px;text-align:right;border-bottom:1px solid #cbd5e1;">3M SAAR</th>
+                    <th style="padding:8px 6px;text-align:right;border-bottom:1px solid #cbd5e1;">Surprise</th>
+                    <th style="padding:8px 6px;text-align:center;border-bottom:1px solid #cbd5e1;">Signal</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {"".join(us_rows_html)}
+                </tbody>
+              </table>
+              {f'<table role="presentation" width="100%" cellspacing="6" cellpadding="0" style="margin-top:10px;"><tr>{"".join(nc_items)}</tr></table>' if nc_items else ''}
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:14px 26px;">
+              <h2 style="margin:0 0 10px;font-size:15px;color:#0f172a;border-bottom:2px solid #0284c7;padding-bottom:5px;">2. Global G6 High-Level Inflation &amp; Surprise Monitor</h2>
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:12px;border:1px solid #e2e8f0;">
+                <thead>
+                  <tr style="background:#f1f5f9;color:#475569;text-transform:uppercase;font-size:10px;letter-spacing:0.04em;">
+                    <th style="padding:8px 10px;text-align:left;border-bottom:1px solid #cbd5e1;">Economy</th>
+                    <th style="padding:8px 6px;text-align:center;border-bottom:1px solid #cbd5e1;">Period</th>
+                    <th style="padding:8px 6px;text-align:right;border-bottom:1px solid #cbd5e1;">Headline YoY</th>
+                    <th style="padding:8px 6px;text-align:right;border-bottom:1px solid #cbd5e1;">Core / Trimmed</th>
+                    <th style="padding:8px 6px;text-align:right;border-bottom:1px solid #cbd5e1;">MoM / QoQ</th>
+                    <th style="padding:8px 6px;text-align:right;border-bottom:1px solid #cbd5e1;">Surprise</th>
+                    <th style="padding:8px 6px;text-align:center;border-bottom:1px solid #cbd5e1;">Signal</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {"".join(g6_rows_html)}
+                </tbody>
+              </table>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:14px 26px 20px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;line-height:1.5;">
+              <b>Methodology &amp; Sources:</b> US series from FRED (BLS/BEA/Dallas/Cleveland/Atlanta Fed). US CPI &amp; PCE surprises compare official releases against final pre-release Federal Reserve Bank of Cleveland Inflation Nowcasts; US sub-components compare latest MoM against trailing 6M average; G6 economies compare latest Headline &amp; Core YoY against prior 3-period averages. International data from Eurostat (<code>prc_hicp_minr</code>), UK ONS (<code>mm23</code>), Japan SBJ/e-Stat (2025-base), Bank of Canada Valet, and RBA Table G1 + ABS/OECD Monthly.<br>
+              Interactive self-contained HTML dashboard is also attached or live at <a href="{html_lib.escape(m["dashboard_url"])}" style="color:#0284c7;">{html_lib.escape(m["dashboard_url"])}</a>.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+"""
+
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>US &amp; Global Inflation Monitor — Live Macro Dashboard</title>
+<style>
+  :root {
+    --bg: #0b1019;
+    --bg-elev: #121a28;
+    --bg-card: #151f30;
+    --bg-hover: #1b2840;
+    --border: #25344d;
+    --text: #e8eef7;
+    --text-muted: #93a4bd;
+    --text-dim: #6b7d97;
+    --grid: rgba(147, 164, 189, 0.14);
+    --axis: rgba(147, 164, 189, 0.38);
+    --recession: rgba(239, 68, 68, 0.13);
+    --recession-stroke: rgba(239, 68, 68, 0.25);
+    --accent: #38bdf8;
+    --blue: #3b82f6;
+    --cyan: #22d3ee;
+    --emerald: #10b981;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --violet: #a78bfa;
+    --orange: #fb923c;
+    --slate: #94a3b8;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    --tooltip-bg: rgba(11, 16, 25, 0.96);
+    --row-alt: rgba(255, 255, 255, 0.02);
+  }
+  [data-theme="light"] {
+    --bg: #f4f6fa;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-hover: #eef2f8;
+    --border: #dce3ee;
+    --text: #0f172a;
+    --text-muted: #475569;
+    --text-dim: #64748b;
+    --grid: rgba(15, 23, 42, 0.08);
+    --axis: rgba(15, 23, 42, 0.26);
+    --recession: rgba(225, 29, 72, 0.10);
+    --recession-stroke: rgba(225, 29, 72, 0.22);
+    --accent: #0284c7;
+    --blue: #2563eb;
+    --cyan: #0891b2;
+    --emerald: #059669;
+    --amber: #d97706;
+    --rose: #e11d48;
+    --violet: #7c3aed;
+    --orange: #ea580c;
+    --slate: #64748b;
+    --shadow: 0 4px 16px rgba(15, 23, 42, 0.07);
+    --tooltip-bg: rgba(255, 255, 255, 0.98);
+    --row-alt: rgba(15, 23, 42, 0.025);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+    min-height: 100vh;
+  }
+  .container {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 20px 22px 52px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 16px;
+    margin-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand h1 {
+    font-size: 1.48rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .badge-live {
+    font-size: 0.7rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    color: var(--emerald);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+  }
+  .subtitle {
+    margin-top: 4px;
+    font-size: 0.82rem;
+    color: var(--text-muted);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .btn-group {
+    display: inline-flex;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+  }
+  .btn-group button {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .btn-group button:hover { color: var(--text); background: var(--bg-hover); }
+  .btn-group button.active { background: var(--accent); color: #fff; }
+  .ctrl-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 7px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .ctrl-btn:hover { background: var(--bg-hover); }
+  .ctrl-btn.active {
+    border-color: var(--amber);
+    background: rgba(245, 158, 11, 0.14);
+    color: var(--amber);
+  }
+
+  .nav-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 18px;
+  }
+  .nav-tab {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 0.82rem;
+    font-weight: 600;
+    padding: 7px 14px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .nav-tab:hover { color: var(--text); border-color: var(--accent); }
+  .nav-tab.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 22px;
+  }
+  @media (max-width: 1120px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 600px) { .kpi-grid { grid-template-columns: 1fr; } }
+  .kpi-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .kpi-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .kpi-label {
+    font-size: 0.73rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+  .kpi-date { font-size: 0.72rem; color: var(--text-dim); }
+  .kpi-value {
+    font-size: 1.52rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-top: 2px;
+  }
+  .kpi-sub {
+    font-size: 0.77rem;
+    color: var(--text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    align-items: center;
+  }
+  .pill {
+    font-size: 0.7rem;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+  }
+  .pill-ok { background: rgba(16, 185, 129, 0.16); color: var(--emerald); }
+  .pill-cool { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+  .pill-warn { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+  .pill-alert { background: rgba(244, 63, 94, 0.18); color: var(--rose); }
+  .pill-neutral { background: rgba(148, 163, 184, 0.16); color: var(--text-muted); }
+
+  .section-block { margin-bottom: 26px; }
+  .section-block.hidden { display: none; }
+  .section-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .section-title {
+    font-size: 1.12rem;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .section-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--accent);
+    display: inline-block;
+  }
+  .section-sub { font-size: 0.8rem; color: var(--text-muted); }
+
+  .table-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    box-shadow: var(--shadow);
+    margin-bottom: 16px;
+    overflow-x: auto;
+  }
+  table.scorecard {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.81rem;
+    min-width: 760px;
+  }
+  table.scorecard th {
+    text-align: right;
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-dim);
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  table.scorecard th:first-child,
+  table.scorecard td:first-child { text-align: left; }
+  table.scorecard th.center,
+  table.scorecard td.center { text-align: center; white-space: nowrap; }
+  table.scorecard td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--grid);
+    text-align: right;
+    vertical-align: middle;
+  }
+  table.scorecard tbody tr:nth-child(even) { background: var(--row-alt); }
+  table.scorecard tbody tr:hover { background: var(--bg-hover); }
+  .sc-name { font-weight: 600; color: var(--text); }
+  .sc-cat { font-size: 0.7rem; color: var(--text-dim); display: block; }
+  .val-hot { color: var(--rose); font-weight: 600; }
+  .val-cool { color: var(--emerald); font-weight: 600; }
+
+  .nowcast-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  @media (max-width: 820px) { .nowcast-strip { grid-template-columns: 1fr; } }
+  .nowcast-box {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .nowcast-title {
+    font-size: 0.73rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--accent);
+    display: flex;
+    justify-content: space-between;
+  }
+  .nowcast-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    font-size: 0.78rem;
+  }
+  .nc-cell-lbl { font-size: 0.69rem; color: var(--text-dim); }
+  .nc-cell-val { font-weight: 700; color: var(--text); }
+
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  @media (max-width: 980px) { .charts-grid { grid-template-columns: 1fr; } }
+  .mini-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 16px;
+  }
+  @media (max-width: 1120px) { .mini-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 720px) { .mini-grid { grid-template-columns: 1fr; } }
+
+  .chart-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 15px 16px 12px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+  }
+  .chart-card.wide { grid-column: span 2; }
+  @media (max-width: 980px) { .chart-card.wide { grid-column: span 1; } }
+  .chart-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .chart-title { font-size: 0.96rem; font-weight: 700; letter-spacing: -0.01em; }
+  .chart-meta { font-size: 0.74rem; color: var(--text-dim); }
+  .chart-toggle {
+    display: inline-flex;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+  }
+  .chart-toggle button {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 0.71rem;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .chart-toggle button.active { background: var(--accent); color: #fff; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 11px;
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    margin-bottom: 8px;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 11px; height: 3px; border-radius: 2px; display: inline-block; }
+  .swatch.box { height: 9px; width: 9px; border-radius: 2px; }
+  .swatch.dashed { background: transparent !important; border-top: 2px dashed; height: 0; }
+  .chart-wrap { position: relative; width: 100%; height: 275px; }
+  .chart-card.wide .chart-wrap { height: 315px; }
+  .chart-card.mini .chart-wrap { height: 210px; }
+  .chart-wrap svg { width: 100%; height: 100%; display: block; overflow: visible; }
+
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 999;
+    background: var(--tooltip-bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 12px;
+    font-size: 0.77rem;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    min-width: 205px;
+    display: none;
+  }
+  .tooltip-date {
+    font-weight: 700;
+    margin-bottom: 5px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+  }
+  .tooltip-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+    padding: 1.5px 0;
+  }
+  .tooltip-label { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); }
+  .tooltip-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .tooltip-val { font-weight: 600; color: var(--text); }
+
+  footer {
+    margin-top: 26px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    font-size: 0.77rem;
+    color: var(--text-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .verify-bar {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 10px;
+    align-items: center;
+    line-height: 1.5;
+  }
+  .series-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+  .series-tag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.7rem;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    padding: 2px 7px;
+    border-radius: 5px;
+    color: var(--text-muted);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <h1>US &amp; Global Inflation Monitor <span class="badge-live">Live Official Feeds</span></h1>
+      <div class="subtitle" id="metaSubtitle">Loading inflation series...</div>
+    </div>
+    <div class="controls">
+      <div class="btn-group" id="rangeGroup" role="group" aria-label="Timeframe">
+        <button data-range="1Y">1Y</button>
+        <button data-range="3Y">3Y</button>
+        <button data-range="5Y" class="active">5Y</button>
+        <button data-range="10Y">10Y</button>
+        <button data-range="MAX">MAX</button>
+      </div>
+      <button class="ctrl-btn" id="clampToggle" title="Exclude 2021-2022 inflation spike from Y-axis auto-scaling to zoom into recent prints">
+        Clamp 2021–22 Peak: OFF
+      </button>
+      <button class="ctrl-btn" id="themeToggle" title="Toggle Light / Dark theme">
+        Light Mode
+      </button>
+      <button class="ctrl-btn" id="csvExport" title="Download visible dataset as CSV">
+        Export CSV
+      </button>
+    </div>
+  </header>
+
+  <nav class="nav-tabs" id="navTabs">
+    <button class="nav-tab active" data-view="all">Overview (All)</button>
+    <button class="nav-tab" data-view="surprises">US Surprises &amp; Momentum</button>
+    <button class="nav-tab" data-view="us">US Inflation Breakdown</button>
+    <button class="nav-tab" data-view="global">Global G6 Monitor</button>
+  </nav>
+
+  <section class="kpi-grid" id="kpiGrid"></section>
+
+  <!-- SECTION 1: US SURPRISES & MOMENTUM -->
+  <div class="section-block" data-section="surprises">
+    <div class="section-header">
+      <div class="section-title"><span class="section-dot" style="background:var(--rose)"></span>US Inflation Surprises &amp; Short-Run Momentum</div>
+      <div class="section-sub">Headline &amp; Core CPI/PCE benchmarked vs. Cleveland Fed Pre-Release Nowcast · Sub-components vs. 6M Avg MoM</div>
+    </div>
+
+    <div class="table-card">
+      <table class="scorecard" id="usScorecardTable"></table>
+      <div class="nowcast-strip" id="nowcastStrip"></div>
+    </div>
+
+    <section class="charts-grid">
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">US CPI Surprise History (Actual &minus; Cleveland Fed Nowcast)</div>
+            <div class="chart-meta">Monthly MoM surprise in pp · Positive = Upside (Hot), Negative = Downside (Cool)</div>
+          </div>
+          <div class="chart-toggle" id="cpiSurpToggle">
+            <button data-mode="core" class="active">Core CPI</button>
+            <button data-mode="headline">Headline CPI</button>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch box" style="background:var(--rose)"></span>Upside Surprise (+)</span>
+          <span class="legend-item"><span class="swatch box" style="background:var(--emerald)"></span>Downside Surprise (&minus;)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>3M Avg Surprise</span>
+        </div>
+        <div class="chart-wrap" id="chart-cpi-surp"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">US PCE Surprise History (Actual &minus; Cleveland Fed Nowcast)</div>
+            <div class="chart-meta">Monthly MoM surprise in pp · Fed's preferred gauge vs. pre-release nowcast</div>
+          </div>
+          <div class="chart-toggle" id="pceSurpToggle">
+            <button data-mode="core" class="active">Core PCE</button>
+            <button data-mode="headline">Headline PCE</button>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch box" style="background:var(--rose)"></span>Upside Surprise (+)</span>
+          <span class="legend-item"><span class="swatch box" style="background:var(--emerald)"></span>Downside Surprise (&minus;)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>3M Avg Surprise</span>
+        </div>
+        <div class="chart-wrap" id="chart-pce-surp"></div>
+      </article>
+
+      <article class="chart-card wide">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">US Inflation Momentum — YoY vs. 3M &amp; 6M Annualized Run-Rates</div>
+            <div class="chart-meta">3M SAAR above YoY signals upside re-acceleration; below YoY signals disinflation</div>
+          </div>
+          <div class="chart-toggle" id="momMetricToggle">
+            <button data-metric="core_cpi" class="active">Core CPI</button>
+            <button data-metric="core_pce">Core PCE</button>
+            <button data-metric="cpi">Headline CPI</button>
+            <button data-metric="supercore">Supercore</button>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>12M YoY %</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>3M Annualized (SAAR)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>6M Annualized (SAAR)</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>2.0% Fed Target</span>
+        </div>
+        <div class="chart-wrap" id="chart-us-momentum"></div>
+      </article>
+    </section>
+  </div>
+
+  <!-- SECTION 2: US INFLATION BREAKDOWN -->
+  <div class="section-block" data-section="us">
+    <div class="section-header">
+      <div class="section-title"><span class="section-dot" style="background:var(--blue)"></span>US Inflation Deep Dive — Headline, Core, Goods, Services, Shelter &amp; Trimmed Mean</div>
+      <div class="section-sub">All US series sourced live from FRED (BLS, BEA, Dallas Fed, Cleveland Fed, Atlanta Fed)</div>
+    </div>
+
+    <section class="charts-grid">
+      <article class="chart-card">
+        <div class="chart-head">
+          <div class="chart-title">US Headline Inflation — CPI, PCE &amp; PPI Final Demand</div>
+          <div class="chart-meta">YoY %, SA (CPIAUCSL, PCEPI, PPIFIS)</div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>Headline CPI</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>Headline PCE</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>Headline PPI</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>2.0% Target</span>
+        </div>
+        <div class="chart-wrap" id="chart-us-headline"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div class="chart-title">US Core Inflation — Core CPI, Core PCE &amp; Core PPI</div>
+          <div class="chart-meta">YoY %, SA (CPILFESL, PCEPILFE, PPIFES)</div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>Core CPI</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Core PCE</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--orange)"></span>Core PPI</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>2.0% Target</span>
+        </div>
+        <div class="chart-wrap" id="chart-us-core"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">US Goods vs. Services Inflation</div>
+            <div class="chart-meta">Core Goods, Core Services &amp; Headline Goods (SA)</div>
+          </div>
+          <div class="chart-toggle" id="gsModeToggle">
+            <button data-mode="yoy" class="active">YoY %</button>
+            <button data-mode="saar3">3M SAAR</button>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>Core Goods</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>Core Services</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--slate)"></span>Headline Goods</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>2.0%</span>
+        </div>
+        <div class="chart-wrap" id="chart-us-goods-services"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">US Shelter vs. Services ex-Shelter ("Supercore")</div>
+            <div class="chart-meta">Shelter, OER, Rent &amp; Services Less Rent of Shelter (SA)</div>
+          </div>
+          <div class="chart-toggle" id="shltModeToggle">
+            <button data-mode="yoy" class="active">YoY %</button>
+            <button data-mode="saar3">3M SAAR</button>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>Shelter</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Services ex-Shelter</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--blue)"></span>OER</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--cyan)"></span>Rent</span>
+        </div>
+        <div class="chart-wrap" id="chart-us-shelter"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div class="chart-title">US Underlying Gauges — Trimmed Mean, Median &amp; Sticky</div>
+          <div class="chart-meta">12M / YoY % (Dallas Fed, Cleveland Fed, Atlanta Fed)</div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--emerald)"></span>Dallas Trimmed PCE</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--accent)"></span>Cleve 16% Trimmed CPI</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Cleve Median CPI</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>Atlanta Core Sticky</span>
+        </div>
+        <div class="chart-wrap" id="chart-us-underlying"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div class="chart-title">US Inflation Expectations — Market Breakevens &amp; Consumer</div>
+          <div class="chart-meta">Monthly avg % (T5YIE, T5YIFR, UMich 1Y MICH)</div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>5Y Breakeven (T5YIE)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>5Y5Y Forward (T5YIFR)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>UMich 1Y Expect.</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>2.0%</span>
+        </div>
+        <div class="chart-wrap" id="chart-us-expectations"></div>
+      </article>
+    </section>
+  </div>
+
+  <!-- SECTION 3: GLOBAL G6 HIGH-LEVEL MONITOR -->
+  <div class="section-block" data-section="global">
+    <div class="section-header">
+      <div class="section-title"><span class="section-dot" style="background:var(--emerald)"></span>Global G6 Inflation Monitor — US, Eurozone, UK, Japan, Canada &amp; Australia</div>
+      <div class="section-sub">High-level cross-country comparison &amp; surprise impulse vs. prior 3-period trend and central bank targets</div>
+    </div>
+
+    <div class="table-card">
+      <table class="scorecard" id="g6ScorecardTable"></table>
+    </div>
+
+    <section class="charts-grid">
+      <article class="chart-card wide">
+        <div class="chart-head">
+          <div class="chart-title">Global G6 Headline Inflation Comparison (YoY %)</div>
+          <div class="chart-meta">US CPI · Eurozone HICP · UK CPI · Japan CPI · Canada CPI · Australia CPI</div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>US</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>Eurozone</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>UK</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>Japan</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Canada</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--emerald)"></span>Australia (Q)</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--slate)"></span>2.0% Target</span>
+        </div>
+        <div class="chart-wrap" id="chart-g6-headline"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div class="chart-title">Global G6 Core / Trimmed Inflation (YoY %)</div>
+          <div class="chart-meta">US Core CPI · EA Core HICP · UK Core · JP ex-Fresh · CA Trim · AU Trim</div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>US</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>Eurozone</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>UK</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>Japan</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Canada</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--emerald)"></span>Australia</span>
+        </div>
+        <div class="chart-wrap" id="chart-g6-core"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div class="chart-title">Global G6 Latest Surprise Impulse (pp)</div>
+          <div class="chart-meta">Latest Headline &amp; Core YoY vs. prior 3-period avg (+ Upside / &minus; Downside)</div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch box" style="background:var(--rose)"></span>Headline Upside (+)</span>
+          <span class="legend-item"><span class="swatch box" style="background:var(--emerald)"></span>Headline Downside (&minus;)</span>
+          <span class="legend-item"><span class="swatch box" style="background:var(--amber)"></span>Core Impulse</span>
+        </div>
+        <div class="chart-wrap" id="chart-g6-surprises"></div>
+      </article>
+    </section>
+
+    <section class="mini-grid" id="g6MiniGrid"></section>
+  </div>
+
+  <footer>
+    <div class="verify-bar" id="verifyBar"></div>
+    <div class="series-tags" id="seriesTags"></div>
+  </footer>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+const DATA = __INFLATION_DATA_JSON__;
+
+const state = {
+  range: "5Y",
+  clampSpike: false,
+  theme: localStorage.getItem("global-inflation-theme") || "dark",
+  view: "all",
+  cpiSurpMode: "core",
+  pceSurpMode: "core",
+  momMetric: "core_cpi",
+  gsMode: "yoy",
+  shltMode: "yoy",
+};
+
+const SPIKE_START = "2021-04-01";
+const SPIKE_END = "2023-03-31";
+
+function applyTheme() {
+  document.documentElement.setAttribute("data-theme", state.theme);
+  document.getElementById("themeToggle").textContent =
+    state.theme === "dark" ? "Light Mode" : "Dark Mode";
+  localStorage.setItem("global-inflation-theme", state.theme);
+}
+
+function fmtSigned(v, dec = 2, suffix = "") {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  const sign = v > 0 ? "+" : "";
+  return `${sign}${Number(v).toLocaleString("en-US", {
+    minimumFractionDigits: dec,
+    maximumFractionDigits: dec,
+  })}${suffix}`;
+}
+
+function fmtNum(v, dec = 2, suffix = "") {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  return `${Number(v).toLocaleString("en-US", {
+    minimumFractionDigits: dec,
+    maximumFractionDigits: dec,
+  })}${suffix}`;
+}
+
+function fmtDateShort(iso) {
+  if (!iso) return "—";
+  const [y, m, d] = iso.split("-");
+  const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  return d === "01" ? `${months[Number(m)-1]} ${y}` : `${months[Number(m)-1]} ${Number(d)}, ${y}`;
+}
+
+function parseDateMs(iso) { return Date.parse(iso + "T00:00:00Z"); }
+
+function getCutoffMs(rows) {
+  if (!rows.length || state.range === "MAX") return -Infinity;
+  const maxDate = rows[rows.length - 1].date;
+  const d = new Date(maxDate + "T00:00:00Z");
+  const years = { "1Y": 1, "3Y": 3, "5Y": 5, "10Y": 10 }[state.range] || 5;
+  d.setUTCFullYear(d.getUTCFullYear() - years);
+  return d.getTime();
+}
+
+function filterRows(rows) {
+  const cutoff = getCutoffMs(rows);
+  return rows.filter(r => parseDateMs(r.date) >= cutoff);
+}
+
+function isSpikeDate(iso) { return iso >= SPIKE_START && iso <= SPIKE_END; }
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function pillHtml(sig) {
+  if (!sig) return `<span class="pill pill-neutral">N/A</span>`;
+  return `<span class="pill ${sig.pill || 'pill-neutral'}">${sig.label || 'N/A'}</span>`;
+}
+
+function valColorClass(v, thresh = 0.03) {
+  if (v === null || v === undefined) return "";
+  if (v >= thresh) return "val-hot";
+  if (v <= -thresh) return "val-cool";
+  return "";
+}
+
+function renderHeaderAndKpis() {
+  const m = DATA.meta;
+  const s = DATA.summary;
+  document.getElementById("metaSubtitle").textContent =
+    `Updated ${m.generated_at_hkt} (${m.generated_at_utc.replace("T"," ").replace("Z"," UTC")}) · US CPI: ${fmtDateShort(s.us_cpi.date)} · Core PCE: ${fmtDateShort(s.us_core_pce.date)} · Eurozone HICP: ${fmtDateShort(DATA.g6.EA.latest.date)}`;
+
+  const nextNc = (s.upcoming_nowcasts && s.upcoming_nowcasts.length) ? s.upcoming_nowcasts[0] : null;
+  const g6Up = s.g6_pulse.upside, g6Dn = s.g6_pulse.downside, g6In = s.g6_pulse.inline;
+  const g6PulsePill = g6Up > g6Dn
+    ? `<span class="pill pill-alert">Upside Bias</span>`
+    : g6Dn > g6Up
+      ? `<span class="pill pill-ok">Downside Bias</span>`
+      : `<span class="pill pill-neutral">Mixed / Balanced</span>`;
+
+  const cards = [
+    {
+      label: "US Headline CPI (YoY)",
+      date: fmtDateShort(s.us_cpi.date),
+      value: `${fmtNum(s.us_cpi.yoy, 2)}%`,
+      sub: `<span>MoM: <b>${fmtSigned(s.us_cpi.mom, 2)}%</b></span><span>3M SAAR: <b>${fmtNum(s.us_cpi.saar3, 2)}%</b></span>`,
+      pill: `${pillHtml(s.us_cpi.signal)} <span style="font-size:0.71rem">(${fmtSigned(s.us_cpi.surp_val, 2)} pp)</span>`,
+    },
+    {
+      label: "US Core CPI (YoY)",
+      date: fmtDateShort(s.us_core_cpi.date),
+      value: `${fmtNum(s.us_core_cpi.yoy, 2)}%`,
+      sub: `<span>MoM: <b>${fmtSigned(s.us_core_cpi.mom, 2)}%</b></span><span>3M SAAR: <b>${fmtNum(s.us_core_cpi.saar3, 2)}%</b></span>`,
+      pill: `${pillHtml(s.us_core_cpi.signal)} <span style="font-size:0.71rem">(${fmtSigned(s.us_core_cpi.surp_val, 2)} pp)</span>`,
+    },
+    {
+      label: "US Core PCE (Fed Target)",
+      date: fmtDateShort(s.us_core_pce.date),
+      value: `${fmtNum(s.us_core_pce.yoy, 2)}%`,
+      sub: `<span>MoM: <b>${fmtSigned(s.us_core_pce.mom, 2)}%</b></span><span>3M SAAR: <b>${fmtNum(s.us_core_pce.saar3, 2)}%</b></span>`,
+      pill: `${pillHtml(s.us_core_pce.signal)} <span style="font-size:0.71rem">(${fmtSigned(s.us_core_pce.surp_val, 2)} pp)</span>`,
+    },
+    {
+      label: "US Core PPI Final Demand",
+      date: fmtDateShort(s.us_core_ppi.date),
+      value: `${fmtNum(s.us_core_ppi.yoy, 2)}%`,
+      sub: `<span>Headline PPI: <b>${fmtNum(s.us_ppi.yoy, 2)}%</b></span><span>MoM: <b>${fmtSigned(s.us_core_ppi.mom, 2)}%</b></span>`,
+      pill: pillHtml(s.us_core_ppi.signal),
+    },
+    {
+      label: "US Services ex-Shelter",
+      date: fmtDateShort(s.us_supercore.date),
+      value: `${fmtNum(s.us_supercore.yoy, 2)}%`,
+      sub: `<span>3M SAAR: <b>${fmtNum(s.us_supercore.saar3, 2)}%</b></span><span>Shelter: <b>${fmtNum(s.us_shelter.yoy, 2)}%</b></span>`,
+      pill: pillHtml(s.us_supercore.signal),
+    },
+    {
+      label: "US Trimmed Mean Gauges",
+      date: fmtDateShort(s.us_dallas_trim.date),
+      value: `${fmtNum(s.us_dallas_trim.yoy, 2)}%`,
+      sub: `<span>Dallas PCE · Cleve CPI: <b>${fmtNum(s.us_cleve_trim.yoy, 2)}%</b></span><span>Sticky: <b>${fmtNum(s.us_atlanta_sticky.yoy, 2)}%</b></span>`,
+      pill: pillHtml(s.us_cleve_trim.signal),
+    },
+    {
+      label: nextNc ? `Cleve Fed Nowcast (${fmtDateShort(nextNc.date)})` : "Cleveland Fed Nowcast",
+      date: s.nowcast_as_of ? s.nowcast_as_of.slice(0, 10) : "Live",
+      value: nextNc ? `${fmtNum(nextNc.core_cpi_yoy_nc, 2)}% Core` : "—",
+      sub: nextNc
+        ? `<span>CPI: <b>${fmtNum(nextNc.cpi_yoy_nc, 2)}%</b></span><span>Core PCE: <b>${fmtNum(nextNc.core_pce_yoy_nc, 2)}%</b></span>`
+        : `<span>Awaiting next cycle</span>`,
+      pill: nextNc ? `<span class="pill pill-cool">MoM ${fmtSigned(nextNc.core_cpi_mom_nc, 2)}%</span>` : "",
+    },
+    {
+      label: "Global G6 Surprise Pulse",
+      date: "US · EA · UK · JP · CA · AU",
+      value: `${g6Up} Up / ${g6Dn} Down`,
+      sub: `<span>${g6In} In-Line</span><span>5Y5Y BEI: <b>${fmtNum(s.expectations.t5yifr, 2)}%</b></span>`,
+      pill: g6PulsePill,
+    },
+  ];
+
+  document.getElementById("kpiGrid").innerHTML = cards.map(c => `
+    <div class="kpi-card">
+      <div class="kpi-top">
+        <span class="kpi-label">${c.label}</span>
+        <span class="kpi-date">${c.date}</span>
+      </div>
+      <div class="kpi-value">${c.value}</div>
+      <div class="kpi-sub">${c.sub} ${c.pill}</div>
+    </div>
+  `).join("");
+}
+
+function renderScorecards() {
+  // 1. US Surprise & Momentum Scorecard
+  const usRows = DATA.us_scorecard.map(r => `
+    <tr>
+      <td><span class="sc-name">${r.label}</span><span class="sc-cat">${r.category}</span></td>
+      <td class="center">${fmtDateShort(r.date)}</td>
+      <td><b>${fmtNum(r.yoy, 2)}%</b></td>
+      <td class="${valColorClass(r.mom, 0.30)}">${r.is_rate_only ? (r.mom_ma3 !== null ? fmtNum(r.mom_ma3, 2) + "% 1M" : "—") : fmtSigned(r.mom, 2) + "%"}</td>
+      <td>${fmtNum(r.saar3, 2)}%</td>
+      <td>${fmtNum(r.saar6, 2)}%</td>
+      <td class="${valColorClass(r.momentum_gap, 0.25)}">${fmtSigned(r.momentum_gap, 2)} pp</td>
+      <td class="${valColorClass(r.surp_val, 0.04)}">
+        ${fmtSigned(r.surp_val, 2)} pp
+        <span class="sc-cat">${r.surp_basis || ""}</span>
+      </td>
+      <td class="center">${pillHtml(r.signal)}</td>
+    </tr>
+  `).join("");
+
+  document.getElementById("usScorecardTable").innerHTML = `
+    <thead>
+      <tr>
+        <th>US Inflation Measure</th>
+        <th class="center">Latest</th>
+        <th>YoY %</th>
+        <th>MoM % / 1M Ann</th>
+        <th>3M SAAR</th>
+        <th>6M SAAR</th>
+        <th>3M vs 12M</th>
+        <th>Recent Surprise</th>
+        <th class="center">Signal</th>
+      </tr>
+    </thead>
+    <tbody>${usRows}</tbody>
+  `;
+
+  // Upcoming Cleveland Fed Nowcast Strip
+  const ncs = DATA.summary.upcoming_nowcasts || [];
+  document.getElementById("nowcastStrip").innerHTML = ncs.slice(0, 2).map(nc => `
+    <div class="nowcast-box">
+      <div class="nowcast-title">
+        <span>Cleveland Fed Live Nowcast — ${fmtDateShort(nc.date)}</span>
+        <span>As of ${(DATA.summary.nowcast_as_of || "").slice(0, 10)}</span>
+      </div>
+      <div class="nowcast-grid">
+        <div><div class="nc-cell-lbl">Headline CPI</div><div class="nc-cell-val">${fmtNum(nc.cpi_yoy_nc, 2)}% YoY</div><div class="nc-cell-lbl">${fmtSigned(nc.cpi_mom_nc, 2)}% MoM</div></div>
+        <div><div class="nc-cell-lbl">Core CPI</div><div class="nc-cell-val">${fmtNum(nc.core_cpi_yoy_nc, 2)}% YoY</div><div class="nc-cell-lbl">${fmtSigned(nc.core_cpi_mom_nc, 2)}% MoM</div></div>
+        <div><div class="nc-cell-lbl">Headline PCE</div><div class="nc-cell-val">${fmtNum(nc.pce_yoy_nc, 2)}% YoY</div><div class="nc-cell-lbl">${fmtSigned(nc.pce_mom_nc, 2)}% MoM</div></div>
+        <div><div class="nc-cell-lbl">Core PCE</div><div class="nc-cell-val">${fmtNum(nc.core_pce_yoy_nc, 2)}% YoY</div><div class="nc-cell-lbl">${fmtSigned(nc.core_pce_mom_nc, 2)}% MoM</div></div>
+      </div>
+    </div>
+  `).join("");
+
+  // 2. Global G6 Scorecard
+  const order = ["US", "EA", "UK", "JP", "CA", "AU"];
+  const g6Rows = order.map(code => {
+    const c = DATA.g6[code];
+    const l = c.latest;
+    let extraNote = "";
+    if (code === "AU" && l.extra_monthly) {
+      const em = l.extra_monthly;
+      extraNote = `<span class="sc-cat" style="color:var(--accent)">ABS/OECD Monthly (${fmtDateShort(em.date)}): ${fmtNum(em.headline_yoy, 1)}% HL / ${fmtNum(em.core_yoy, 1)}% Core</span>`;
+    } else if (code === "JP" && l.extra_monthly) {
+      extraNote = `<span class="sc-cat">Core-Core: ${fmtNum(l.extra_monthly.value, 1)}%</span>`;
+    } else if (code === "CA" && l.extra_monthly) {
+      extraNote = `<span class="sc-cat">CPI-Median: ${fmtNum(l.extra_monthly.value, 1)}%</span>`;
+    }
+    const surpNum = (code === "US" && l.nowcast_yoy_surp !== null && l.nowcast_yoy_surp !== undefined)
+      ? l.nowcast_yoy_surp : l.composite_surp;
+    const surpSub = (code === "US" && l.nowcast_yoy_surp !== null && l.nowcast_yoy_surp !== undefined)
+      ? "vs Cleve Nowcast (YoY)" : "HL & Core vs Prior 3P";
+    const momSuffix = code === "AU" ? "% QoQ" : "% MoM";
+    return `
+      <tr>
+        <td><span class="sc-name">${c.name}</span><span class="sc-cat">${c.target_label} · ${c.source}</span></td>
+        <td class="center">${fmtDateShort(l.date)}</td>
+        <td><b>${fmtNum(l.headline_yoy, 2)}%</b>${extraNote}</td>
+        <td><b>${fmtNum(l.core_yoy, 2)}%</b><span class="sc-cat">${c.core_label}</span></td>
+        <td>${l.headline_mom !== null ? fmtSigned(l.headline_mom, 2) + momSuffix : "—"}</td>
+        <td>${fmtNum(l.headline_ma3, 2)}%</td>
+        <td class="${valColorClass(l.vs_target, 0.3)}">${fmtSigned(l.vs_target, 2)} pp</td>
+        <td class="${valColorClass(surpNum, 0.10)}">
+          ${fmtSigned(surpNum, 2)} pp
+          <span class="sc-cat">${surpSub}</span>
+        </td>
+        <td class="center">${pillHtml(l.signal)}</td>
+      </tr>
+    `;
+  }).join("");
+
+  document.getElementById("g6ScorecardTable").innerHTML = `
+    <thead>
+      <tr>
+        <th>Economy</th>
+        <th class="center">Latest</th>
+        <th>Headline YoY</th>
+        <th>Core / Trimmed</th>
+        <th>Latest MoM / QoQ</th>
+        <th>3P Avg HL</th>
+        <th>vs CB Target</th>
+        <th>Surprise Impulse</th>
+        <th class="center">Signal</th>
+      </tr>
+    </thead>
+    <tbody>${g6Rows}</tbody>
+  `;
+}
+
+function niceTicks(minVal, maxVal, count = 5) {
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return [0, 1];
+  if (minVal === maxVal) { minVal -= 1; maxVal += 1; }
+  const span = maxVal - minVal;
+  const rawStep = span / Math.max(1, count - 1);
+  const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const norm = rawStep / mag;
+  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10) * mag;
+  const lo = Math.floor(minVal / step) * step;
+  const hi = Math.ceil(maxVal / step) * step;
+  const ticks = [];
+  for (let v = lo; v <= hi + step * 0.25; v += step) {
+    ticks.push(Math.abs(v) < 1e-10 ? 0 : Number(v.toFixed(6)));
+  }
+  return ticks;
+}
+
+function computeDomain(rows, keys, opts = {}) {
+  const vals = [];
+  for (const r of rows) {
+    if (state.clampSpike && opts.clampSpike !== false && isSpikeDate(r.date)) continue;
+    for (const k of keys) {
+      const v = r[k];
+      if (v !== null && v !== undefined && Number.isFinite(v)) vals.push(v);
+    }
+  }
+  if (!vals.length) {
+    for (const r of rows) {
+      for (const k of keys) {
+        const v = r[k];
+        if (v !== null && v !== undefined && Number.isFinite(v)) vals.push(v);
+      }
+    }
+  }
+  if (!vals.length) return { min: 0, max: 5, ticks: [0, 1, 2, 3, 4, 5] };
+  let lo = Math.min(...vals);
+  let hi = Math.max(...vals);
+  if (opts.includeZero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (opts.minFloor !== undefined) lo = Math.min(lo, opts.minFloor);
+  if (opts.maxCeil !== undefined) hi = Math.max(hi, opts.maxCeil);
+  const pad = (hi - lo) * 0.09 || 0.5;
+  if (!opts.exactFloor) lo -= pad;
+  hi += pad;
+  const ticks = niceTicks(lo, hi, opts.tickCount || 5);
+  return { min: ticks[0], max: ticks[ticks.length - 1], ticks };
+}
+
+const tooltipEl = document.getElementById("tooltip");
+
+function showTooltip(evt, title, items) {
+  tooltipEl.innerHTML = `
+    <div class="tooltip-date">${title}</div>
+    ${items.map(it => `
+      <div class="tooltip-row">
+        <span class="tooltip-label"><span class="tooltip-dot" style="background:${it.color}"></span>${it.label}</span>
+        <span class="tooltip-val">${it.text}</span>
+      </div>
+    `).join("")}
+  `;
+  tooltipEl.style.display = "block";
+  const pad = 14;
+  const tw = tooltipEl.offsetWidth;
+  const th = tooltipEl.offsetHeight;
+  let left = evt.clientX + pad;
+  let top = evt.clientY - th / 2;
+  if (left + tw > window.innerWidth - 10) left = evt.clientX - tw - pad;
+  if (top < 10) top = 10;
+  if (top + th > window.innerHeight - 10) top = window.innerHeight - th - 10;
+  tooltipEl.style.left = `${left}px`;
+  tooltipEl.style.top = `${top}px`;
+}
+
+function hideTooltip() { tooltipEl.style.display = "none"; }
+
+function drawChart(containerId, config) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const rows = filterRows(config.rows);
+  if (rows.length < 2) {
+    el.innerHTML = `<div style="padding:24px;color:var(--text-dim)">No data in range</div>`;
+    return;
+  }
+
+  const width = Math.max(280, el.clientWidth || 560);
+  const height = el.clientHeight || 275;
+  const pad = { top: 14, right: 16, bottom: 26, left: 48 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  const times = rows.map(r => parseDateMs(r.date));
+  const tMin = times[0];
+  const tMax = times[times.length - 1];
+  const xScale = t => pad.left + ((t - tMin) / Math.max(1, tMax - tMin)) * plotW;
+
+  const leftDomain = computeDomain(rows, config.leftKeys, config.leftOpts || {});
+  const yLeft = v => {
+    const clamped = Math.max(leftDomain.min, Math.min(leftDomain.max, v));
+    return pad.top + (1 - (clamped - leftDomain.min) / Math.max(1e-9, leftDomain.max - leftDomain.min)) * plotH;
+  };
+
+  const clipId = `clip-${containerId}`;
+  const gridColor = cssVar("--grid");
+  const axisColor = cssVar("--axis");
+  const textDim = cssVar("--text-dim");
+  const recFill = cssVar("--recession");
+
+  const parts = [];
+  parts.push(`<svg viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">`);
+  parts.push(`<defs><clipPath id="${clipId}"><rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}"/></clipPath></defs>`);
+
+  // Recession shading
+  if (config.recessions !== false) {
+    parts.push(`<g clip-path="url(#${clipId})">`);
+    for (const rec of DATA.recessions) {
+      const rs = parseDateMs(rec.start), re = parseDateMs(rec.end);
+      if (re < tMin || rs > tMax) continue;
+      const x1 = Math.max(pad.left, xScale(rs));
+      const x2 = Math.min(pad.left + plotW, xScale(re));
+      if (x2 > x1) {
+        parts.push(`<rect x="${x1.toFixed(1)}" y="${pad.top}" width="${(x2 - x1).toFixed(1)}" height="${plotH}" fill="${recFill}"/>`);
+      }
+    }
+    parts.push(`</g>`);
+  }
+
+  // Gridlines & Left Y ticks
+  for (const tv of leftDomain.ticks) {
+    const y = yLeft(tv);
+    parts.push(`<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${pad.left + plotW}" y2="${y.toFixed(1)}" stroke="${gridColor}" stroke-width="1"/>`);
+    const label = config.leftTickFmt ? config.leftTickFmt(tv) : `${fmtNum(tv, 1)}%`;
+    parts.push(`<text x="${pad.left - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${textDim}">${label}</text>`);
+  }
+
+  // X-axis ticks
+  const tickCount = Math.min(7, Math.max(3, Math.floor(plotW / 105)));
+  for (let i = 0; i < tickCount; i++) {
+    const idx = Math.round((i / Math.max(1, tickCount - 1)) * (rows.length - 1));
+    const x = xScale(times[idx]);
+    const iso = rows[idx].date;
+    const lbl = state.range === "1Y" ? fmtDateShort(iso) : iso.slice(0, 7);
+    parts.push(`<line x1="${x.toFixed(1)}" y1="${pad.top + plotH}" x2="${x.toFixed(1)}" y2="${pad.top + plotH + 4}" stroke="${axisColor}" stroke-width="1"/>`);
+    parts.push(`<text x="${x.toFixed(1)}" y="${height - 6}" text-anchor="middle" font-size="10.5" fill="${textDim}">${lbl}</text>`);
+  }
+
+  parts.push(`<g clip-path="url(#${clipId})">`);
+  // Reference lines
+  for (const ref of (config.refLines || [])) {
+    const y = yLeft(ref.value);
+    parts.push(`<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${pad.left + plotW}" y2="${y.toFixed(1)}" stroke="${ref.color}" stroke-width="${ref.width || 1.2}" ${ref.dash ? `stroke-dasharray="${ref.dash}"` : ""}/>`);
+  }
+
+  // Signed surprise bars (rose for positive, emerald for negative)
+  if (config.signedBarKey) {
+    const bw = Math.max(2, Math.min(13, (plotW / rows.length) * 0.68));
+    const y0 = yLeft(0);
+    const cPos = cssVar("--rose");
+    const cNeg = cssVar("--emerald");
+    for (let i = 0; i < rows.length; i++) {
+      const v = rows[i][config.signedBarKey];
+      if (v === null || v === undefined || !Number.isFinite(v)) continue;
+      const x = xScale(times[i]) - bw / 2;
+      const yv = yLeft(v);
+      const yTop = Math.min(y0, yv);
+      const h = Math.max(1, Math.abs(yv - y0));
+      parts.push(`<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="1.2" fill="${v >= 0 ? cPos : cNeg}" opacity="0.78"/>`);
+    }
+  }
+
+  // Lines
+  for (const line of (config.lines || [])) {
+    let dPath = "";
+    let segStarted = false;
+    const pts = [];
+    for (let i = 0; i < rows.length; i++) {
+      const v = rows[i][line.key];
+      if (v === null || v === undefined || !Number.isFinite(v)) {
+        if (!line.connectNulls) segStarted = false;
+        continue;
+      }
+      const x = xScale(times[i]);
+      const y = yLeft(v);
+      dPath += `${segStarted ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`;
+      segStarted = true;
+      pts.push([x, y]);
+    }
+    if (dPath) {
+      parts.push(`<path d="${dPath}" fill="none" stroke="${line.color}" stroke-width="${line.width || 2.1}" ${line.dash ? `stroke-dasharray="${line.dash}"` : ""} stroke-linejoin="round" stroke-linecap="round"/>`);
+    }
+    if (line.dots && pts.length <= 40) {
+      for (const [px, py] of pts) {
+        parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="2.6" fill="${line.color}"/>`);
+      }
+    }
+  }
+
+  parts.push(`<line class="xhair" x1="0" y1="${pad.top}" x2="0" y2="${pad.top + plotH}" stroke="${axisColor}" stroke-width="1" stroke-dasharray="3,3" style="display:none"/>`);
+  parts.push(`</g>`);
+  parts.push(`<rect class="overlay" x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"/>`);
+  parts.push(`</svg>`);
+
+  el.innerHTML = parts.join("");
+  const svg = el.querySelector("svg");
+  const overlay = svg.querySelector(".overlay");
+  const xhair = svg.querySelector(".xhair");
+
+  overlay.addEventListener("mousemove", evt => {
+    const rect = svg.getBoundingClientRect();
+    const mx = ((evt.clientX - rect.left) / rect.width) * width;
+    const ratio = Math.max(0, Math.min(1, (mx - pad.left) / plotW));
+    const targetTime = tMin + ratio * (tMax - tMin);
+    let lo = 0, hi = times.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (times[mid] < targetTime) lo = mid + 1;
+      else hi = mid;
+    }
+    let idx = lo;
+    if (idx > 0 && Math.abs(times[idx - 1] - targetTime) < Math.abs(times[idx] - targetTime)) idx--;
+    const r = rows[idx];
+    const cx = xScale(times[idx]);
+    xhair.setAttribute("x1", cx.toFixed(1));
+    xhair.setAttribute("x2", cx.toFixed(1));
+    xhair.style.display = "block";
+    showTooltip(evt, fmtDateShort(r.date), config.tooltip(r));
+  });
+
+  overlay.addEventListener("mouseleave", () => {
+    xhair.style.display = "none";
+    hideTooltip();
+  });
+}
+
+function drawG6SurpriseBars(containerId) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const order = ["US", "EA", "UK", "JP", "CA", "AU"];
+  const items = order.map(code => {
+    const c = DATA.g6[code];
+    const l = c.latest;
+    const hl = (code === "US" && l.nowcast_yoy_surp !== null && l.nowcast_yoy_surp !== undefined)
+      ? l.nowcast_yoy_surp : (l.headline_surp ?? 0);
+    const cr = (code === "US" && l.nowcast_core_yoy_surp !== null && l.nowcast_core_yoy_surp !== undefined)
+      ? l.nowcast_core_yoy_surp : (l.core_surp ?? 0);
+    return { code, name: c.name, date: l.date, hl, cr, sig: l.signal };
+  });
+
+  const width = Math.max(300, el.clientWidth || 560);
+  const height = el.clientHeight || 275;
+  const pad = { top: 18, right: 18, bottom: 34, left: 48 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  const vals = items.flatMap(d => [d.hl, d.cr]).filter(Number.isFinite);
+  const absMax = Math.max(0.4, ...vals.map(Math.abs)) * 1.2;
+  const ticks = niceTicks(-absMax, absMax, 5);
+  const lo = ticks[0], hi = ticks[ticks.length - 1];
+  const yScale = v => pad.top + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * plotH;
+  const y0 = yScale(0);
+
+  const gridColor = cssVar("--grid");
+  const axisColor = cssVar("--axis");
+  const textDim = cssVar("--text-dim");
+  const textColor = cssVar("--text");
+  const cRose = cssVar("--rose");
+  const cEmerald = cssVar("--emerald");
+  const cAmber = cssVar("--amber");
+
+  const parts = [`<svg viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">`];
+  for (const tv of ticks) {
+    const y = yScale(tv);
+    parts.push(`<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${pad.left + plotW}" y2="${y.toFixed(1)}" stroke="${tv === 0 ? axisColor : gridColor}" stroke-width="${tv === 0 ? 1.3 : 1}"/>`);
+    parts.push(`<text x="${pad.left - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${textDim}">${fmtSigned(tv, 2)}</text>`);
+  }
+
+  const slotW = plotW / items.length;
+  const barW = Math.min(24, slotW * 0.28);
+  items.forEach((it, idx) => {
+    const cx = pad.left + slotW * (idx + 0.5);
+    const hlY = yScale(it.hl);
+    const crY = yScale(it.cr);
+    const hlColor = it.hl >= 0 ? cRose : cEmerald;
+    parts.push(`<rect class="g6-bar" data-idx="${idx}" x="${(cx - barW - 2).toFixed(1)}" y="${Math.min(y0, hlY).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, Math.abs(hlY - y0)).toFixed(1)}" rx="3" fill="${hlColor}" opacity="0.85"/>`);
+    parts.push(`<rect class="g6-bar" data-idx="${idx}" x="${(cx + 2).toFixed(1)}" y="${Math.min(y0, crY).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, Math.abs(crY - y0)).toFixed(1)}" rx="3" fill="${cAmber}" opacity="0.82"/>`);
+    parts.push(`<text x="${cx.toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="11" font-weight="600" fill="${textColor}">${it.code}</text>`);
+  });
+  parts.push(`</svg>`);
+  el.innerHTML = parts.join("");
+
+  el.querySelectorAll(".g6-bar").forEach(rect => {
+    rect.style.cursor = "pointer";
+    rect.addEventListener("mousemove", evt => {
+      const it = items[Number(rect.dataset.idx)];
+      showTooltip(evt, `${it.name} (${fmtDateShort(it.date)})`, [
+        { label: "Headline Surprise", color: it.hl >= 0 ? cRose : cEmerald, text: `${fmtSigned(it.hl, 2)} pp` },
+        { label: "Core Surprise", color: cAmber, text: `${fmtSigned(it.cr, 2)} pp` },
+        { label: "Signal", color: it.hl >= 0 ? cRose : cEmerald, text: it.sig.label },
+      ]);
+    });
+    rect.addEventListener("mouseleave", hideTooltip);
+  });
+}
+
+function renderG6MiniCards() {
+  const countries = ["EA", "UK", "JP", "CA", "AU"];
+  const grid = document.getElementById("g6MiniGrid");
+  grid.innerHTML = countries.map(code => {
+    const c = DATA.g6[code];
+    const l = c.latest;
+    return `
+      <article class="chart-card mini">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">${c.name} — ${fmtNum(l.headline_yoy, 1)}% HL / ${fmtNum(l.core_yoy, 1)}% Core</div>
+            <div class="chart-meta">${fmtDateShort(l.date)} · ${c.target_label}</div>
+          </div>
+          ${pillHtml(l.signal)}
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--accent)"></span>Headline YoY</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>${c.core_label}</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>Target (${c.target}%)</span>
+        </div>
+        <div class="chart-wrap" id="mini-${code}"></div>
+      </article>
+    `;
+  }).join("");
+
+  const cAccent = cssVar("--accent");
+  const cAmber = cssVar("--amber");
+  const cEmerald = cssVar("--emerald");
+  const cSlate = cssVar("--slate");
+
+  countries.forEach(code => {
+    const c = DATA.g6[code];
+    drawChart(`mini-${code}`, {
+      rows: c.rows,
+      leftKeys: ["headline_yoy", "core_yoy"],
+      leftOpts: { includeZero: false, minFloor: 0, maxCeil: 3.5, tickCount: 4 },
+      refLines: [{ value: c.target, color: cEmerald, width: 1.2, dash: "4,3" }],
+      recessions: false,
+      lines: [
+        { key: "headline_yoy", color: cAccent, width: 2.1, connectNulls: true },
+        { key: "core_yoy", color: cAmber, width: 1.9, connectNulls: true },
+      ],
+      tooltip: r => [
+        { label: "Headline YoY", color: cAccent, text: `${fmtNum(r.headline_yoy, 2)}%` },
+        { label: c.core_label, color: cAmber, text: `${fmtNum(r.core_yoy, 2)}%` },
+        { label: "3P Avg HL", color: cSlate, text: `${fmtNum(r.headline_ma3, 2)}%` },
+        { label: "Trend Surprise", color: (r.headline_surp ?? 0) >= 0 ? cssVar("--rose") : cEmerald, text: `${fmtSigned(r.headline_surp, 2)} pp` },
+      ],
+    });
+  });
+}
+
+function renderAllCharts() {
+  const cBlue = cssVar("--blue");
+  const cCyan = cssVar("--cyan");
+  const cEmerald = cssVar("--emerald");
+  const cAmber = cssVar("--amber");
+  const cRose = cssVar("--rose");
+  const cViolet = cssVar("--violet");
+  const cOrange = cssVar("--orange");
+  const cSlate = cssVar("--slate");
+  const cAccent = cssVar("--accent");
+  const cAxis = cssVar("--axis");
+
+  // 1. US CPI Surprises
+  const cpiKey = state.cpiSurpMode === "core" ? "core_cpi_mom_surp" : "cpi_mom_surp";
+  const cpiMaKey = state.cpiSurpMode === "core" ? "core_cpi_mom_surp_ma3" : "cpi_mom_surp_ma3";
+  const cpiNcKey = state.cpiSurpMode === "core" ? "core_cpi_mom_nc" : "cpi_mom_nc";
+  drawChart("chart-cpi-surp", {
+    rows: DATA.series.us_surprises.filter(r => r[cpiKey] !== null),
+    leftKeys: [cpiKey, cpiMaKey],
+    leftOpts: { includeZero: true, clampSpike: false, minFloor: -0.25, maxCeil: 0.25 },
+    leftTickFmt: v => `${fmtSigned(v, 2)}`,
+    refLines: [{ value: 0, color: cAxis, width: 1.2 }],
+    signedBarKey: cpiKey,
+    lines: [{ key: cpiMaKey, color: cAmber, width: 2.1 }],
+    tooltip: r => [
+      { label: `${state.cpiSurpMode === "core" ? "Core CPI" : "Headline CPI"} MoM Surprise`, color: (r[cpiKey] ?? 0) >= 0 ? cRose : cEmerald, text: `${fmtSigned(r[cpiKey], 2)} pp` },
+      { label: "Pre-Release Nowcast", color: cSlate, text: `${fmtSigned(r[cpiNcKey], 2)}% MoM` },
+      { label: "3M Avg Surprise", color: cAmber, text: `${fmtSigned(r[cpiMaKey], 2)} pp` },
+    ],
+  });
+
+  // 2. US PCE Surprises
+  const pceKey = state.pceSurpMode === "core" ? "core_pce_mom_surp" : "pce_mom_surp";
+  const pceMaKey = state.pceSurpMode === "core" ? "core_pce_mom_surp_ma3" : "pce_mom_surp_ma3";
+  const pceNcKey = state.pceSurpMode === "core" ? "core_pce_mom_nc" : "pce_mom_nc";
+  drawChart("chart-pce-surp", {
+    rows: DATA.series.us_surprises.filter(r => r[pceKey] !== null),
+    leftKeys: [pceKey, pceMaKey],
+    leftOpts: { includeZero: true, clampSpike: false, minFloor: -0.20, maxCeil: 0.20 },
+    leftTickFmt: v => `${fmtSigned(v, 2)}`,
+    refLines: [{ value: 0, color: cAxis, width: 1.2 }],
+    signedBarKey: pceKey,
+    lines: [{ key: pceMaKey, color: cCyan, width: 2.1 }],
+    tooltip: r => [
+      { label: `${state.pceSurpMode === "core" ? "Core PCE" : "Headline PCE"} MoM Surprise`, color: (r[pceKey] ?? 0) >= 0 ? cRose : cEmerald, text: `${fmtSigned(r[pceKey], 2)} pp` },
+      { label: "Pre-Release Nowcast", color: cSlate, text: `${fmtSigned(r[pceNcKey], 2)}% MoM` },
+      { label: "3M Avg Surprise", color: cCyan, text: `${fmtSigned(r[pceMaKey], 2)} pp` },
+    ],
+  });
+
+  // 3. US Momentum (YoY vs 3M SAAR vs 6M SAAR)
+  let momRows = DATA.series.us_headline_core;
+  let kYoy = `${state.momMetric}_yoy`, kS3 = `${state.momMetric}_saar3`, kS6 = `${state.momMetric}_saar6`;
+  if (state.momMetric === "supercore") {
+    momRows = DATA.series.us_shelter;
+    kYoy = "supercore_yoy"; kS3 = "supercore_saar3"; kS6 = "shelter_saar3";
+  }
+  const momLines = [
+    { key: kYoy, color: cBlue, width: 2.3 },
+    { key: kS3, color: cRose, width: 1.9 },
+  ];
+  if (state.momMetric !== "supercore") {
+    momLines.push({ key: kS6, color: cAmber, width: 1.9 });
+  }
+  drawChart("chart-us-momentum", {
+    rows: momRows.filter(r => r[kYoy] !== null),
+    leftKeys: state.momMetric === "supercore" ? [kYoy, kS3] : [kYoy, kS3, kS6],
+    leftOpts: { includeZero: false, minFloor: 0, maxCeil: 4.5 },
+    refLines: [{ value: 2.0, color: cEmerald, width: 1.3, dash: "5,4" }],
+    lines: momLines,
+    tooltip: r => {
+      const out = [
+        { label: "12M YoY %", color: cBlue, text: `${fmtNum(r[kYoy], 2)}%` },
+        { label: "3M Annualized", color: cRose, text: `${fmtNum(r[kS3], 2)}%` },
+      ];
+      if (state.momMetric !== "supercore") {
+        out.push({ label: "6M Annualized", color: cAmber, text: `${fmtNum(r[kS6], 2)}%` });
+      }
+      return out;
+    },
+  });
+
+  // 4. US Headline (CPI, PCE, PPI)
+  drawChart("chart-us-headline", {
+    rows: DATA.series.us_headline_core.filter(r => r.cpi_yoy !== null),
+    leftKeys: ["cpi_yoy", "pce_yoy", "ppi_yoy"],
+    leftOpts: { includeZero: true },
+    refLines: [
+      { value: 0, color: cAxis, width: 1.0 },
+      { value: 2.0, color: cEmerald, width: 1.3, dash: "5,4" },
+    ],
+    lines: [
+      { key: "cpi_yoy", color: cBlue, width: 2.2 },
+      { key: "pce_yoy", color: cCyan, width: 2.0 },
+      { key: "ppi_yoy", color: cAmber, width: 1.7 },
+    ],
+    tooltip: r => [
+      { label: "Headline CPI YoY", color: cBlue, text: `${fmtNum(r.cpi_yoy, 2)}%` },
+      { label: "Headline PCE YoY", color: cCyan, text: `${fmtNum(r.pce_yoy, 2)}%` },
+      { label: "Headline PPI YoY", color: cAmber, text: `${fmtNum(r.ppi_yoy, 2)}%` },
+    ],
+  });
+
+  // 5. US Core (Core CPI, Core PCE, Core PPI)
+  drawChart("chart-us-core", {
+    rows: DATA.series.us_headline_core.filter(r => r.core_cpi_yoy !== null),
+    leftKeys: ["core_cpi_yoy", "core_pce_yoy", "core_ppi_yoy"],
+    leftOpts: { minFloor: 0, maxCeil: 4.5 },
+    refLines: [{ value: 2.0, color: cEmerald, width: 1.3, dash: "5,4" }],
+    lines: [
+      { key: "core_cpi_yoy", color: cRose, width: 2.2 },
+      { key: "core_pce_yoy", color: cViolet, width: 2.1 },
+      { key: "core_ppi_yoy", color: cOrange, width: 1.7 },
+    ],
+    tooltip: r => [
+      { label: "Core CPI YoY", color: cRose, text: `${fmtNum(r.core_cpi_yoy, 2)}%` },
+      { label: "Core PCE YoY", color: cViolet, text: `${fmtNum(r.core_pce_yoy, 2)}%` },
+      { label: "Core PPI YoY", color: cOrange, text: `${fmtNum(r.core_ppi_yoy, 2)}%` },
+    ],
+  });
+
+  // 6. US Goods vs Services
+  const gsSuf = state.gsMode === "saar3" ? "saar3" : "yoy";
+  drawChart("chart-us-goods-services", {
+    rows: DATA.series.us_components.filter(r => r[`core_goods_${gsSuf}`] !== null),
+    leftKeys: [`core_goods_${gsSuf}`, `core_services_${gsSuf}`, `goods_${gsSuf}`],
+    leftOpts: { includeZero: true },
+    refLines: [
+      { value: 0, color: cAxis, width: 1.0 },
+      { value: 2.0, color: cEmerald, width: 1.2, dash: "5,4" },
+    ],
+    lines: [
+      { key: `core_goods_${gsSuf}`, color: cCyan, width: 2.2 },
+      { key: `core_services_${gsSuf}`, color: cRose, width: 2.2 },
+      { key: `goods_${gsSuf}`, color: cSlate, width: 1.4, dash: "4,3" },
+    ],
+    tooltip: r => [
+      { label: `Core Goods (${state.gsMode.toUpperCase()})`, color: cCyan, text: `${fmtNum(r[`core_goods_${gsSuf}`], 2)}%` },
+      { label: `Core Services (${state.gsMode.toUpperCase()})`, color: cRose, text: `${fmtNum(r[`core_services_${gsSuf}`], 2)}%` },
+      { label: `Headline Goods (${state.gsMode.toUpperCase()})`, color: cSlate, text: `${fmtNum(r[`goods_${gsSuf}`], 2)}%` },
+    ],
+  });
+
+  // 7. US Shelter vs Services ex-Shelter
+  const shSuf = state.shltMode === "saar3" ? "saar3" : "yoy";
+  drawChart("chart-us-shelter", {
+    rows: DATA.series.us_shelter.filter(r => r[`shelter_${shSuf}`] !== null),
+    leftKeys: [`shelter_${shSuf}`, `supercore_${shSuf}`, `oer_${shSuf}`, `rent_${shSuf}`],
+    leftOpts: { minFloor: 0, maxCeil: 5 },
+    refLines: [{ value: 2.0, color: cEmerald, width: 1.2, dash: "5,4" }],
+    lines: [
+      { key: `shelter_${shSuf}`, color: cAmber, width: 2.2 },
+      { key: `supercore_${shSuf}`, color: cViolet, width: 2.2 },
+      { key: `oer_${shSuf}`, color: cBlue, width: 1.5, dash: "4,3" },
+      { key: `rent_${shSuf}`, color: cCyan, width: 1.5, dash: "3,3" },
+    ],
+    tooltip: r => [
+      { label: `Shelter (${state.shltMode.toUpperCase()})`, color: cAmber, text: `${fmtNum(r[`shelter_${shSuf}`], 2)}%` },
+      { label: `Services ex-Shelter`, color: cViolet, text: `${fmtNum(r[`supercore_${shSuf}`], 2)}%` },
+      { label: `OER`, color: cBlue, text: `${fmtNum(r[`oer_${shSuf}`], 2)}%` },
+      { label: `Rent`, color: cCyan, text: `${fmtNum(r[`rent_${shSuf}`], 2)}%` },
+    ],
+  });
+
+  // 8. US Underlying (Trimmed Mean, Median, Sticky)
+  drawChart("chart-us-underlying", {
+    rows: DATA.series.us_underlying.filter(r => r.dallas_trim_pce_12m !== null || r.cleve_trim_cpi_yoy !== null),
+    leftKeys: ["dallas_trim_pce_12m", "cleve_trim_cpi_yoy", "cleve_med_cpi_yoy", "atlanta_sticky_core"],
+    leftOpts: { minFloor: 1.0, maxCeil: 4.5 },
+    refLines: [{ value: 2.0, color: cEmerald, width: 1.2, dash: "5,4" }],
+    lines: [
+      { key: "dallas_trim_pce_12m", color: cEmerald, width: 2.2 },
+      { key: "cleve_trim_cpi_yoy", color: cAccent, width: 2.0 },
+      { key: "cleve_med_cpi_yoy", color: cViolet, width: 1.9 },
+      { key: "atlanta_sticky_core", color: cAmber, width: 1.9 },
+    ],
+    tooltip: r => [
+      { label: "Dallas Trimmed PCE (12M)", color: cEmerald, text: `${fmtNum(r.dallas_trim_pce_12m, 2)}%` },
+      { label: "Cleve 16% Trimmed CPI", color: cAccent, text: `${fmtNum(r.cleve_trim_cpi_yoy, 2)}%` },
+      { label: "Cleve Median CPI", color: cViolet, text: `${fmtNum(r.cleve_med_cpi_yoy, 2)}%` },
+      { label: "Atlanta Core Sticky", color: cAmber, text: `${fmtNum(r.atlanta_sticky_core, 2)}%` },
+    ],
+  });
+
+  // 9. US Expectations
+  drawChart("chart-us-expectations", {
+    rows: DATA.series.us_expectations.filter(r => r.t5yie !== null),
+    leftKeys: ["t5yie", "t5yifr", "mich"],
+    leftOpts: { minFloor: 1.0, maxCeil: 5.0 },
+    refLines: [{ value: 2.0, color: cEmerald, width: 1.2, dash: "5,4" }],
+    lines: [
+      { key: "t5yie", color: cBlue, width: 2.1 },
+      { key: "t5yifr", color: cCyan, width: 2.1 },
+      { key: "mich", color: cRose, width: 1.8 },
+    ],
+    tooltip: r => [
+      { label: "5Y Breakeven (T5YIE)", color: cBlue, text: `${fmtNum(r.t5yie, 2)}%` },
+      { label: "5Y5Y Forward (T5YIFR)", color: cCyan, text: `${fmtNum(r.t5yifr, 2)}%` },
+      { label: "UMich 1Y Expect.", color: cRose, text: `${fmtNum(r.mich, 1)}%` },
+    ],
+  });
+
+  // 10. Global G6 Headline Comparison
+  drawChart("chart-g6-headline", {
+    rows: DATA.series.g6_headline,
+    leftKeys: ["US", "EA", "UK", "JP", "CA", "AU"],
+    leftOpts: { includeZero: true, maxCeil: 5.0 },
+    refLines: [
+      { value: 0, color: cAxis, width: 1.0 },
+      { value: 2.0, color: cSlate, width: 1.3, dash: "5,4" },
+    ],
+    recessions: false,
+    lines: [
+      { key: "US", color: cBlue, width: 2.3, connectNulls: true },
+      { key: "EA", color: cCyan, width: 2.0, connectNulls: true },
+      { key: "UK", color: cRose, width: 2.0, connectNulls: true },
+      { key: "JP", color: cAmber, width: 2.0, connectNulls: true },
+      { key: "CA", color: cViolet, width: 1.9, connectNulls: true },
+      { key: "AU", color: cEmerald, width: 1.9, connectNulls: true },
+    ],
+    tooltip: r => [
+      { label: "US CPI", color: cBlue, text: `${fmtNum(r.US, 2)}%` },
+      { label: "Eurozone HICP", color: cCyan, text: `${fmtNum(r.EA, 2)}%` },
+      { label: "UK CPI", color: cRose, text: `${fmtNum(r.UK, 2)}%` },
+      { label: "Japan CPI", color: cAmber, text: `${fmtNum(r.JP, 2)}%` },
+      { label: "Canada CPI", color: cViolet, text: `${fmtNum(r.CA, 2)}%` },
+      { label: "Australia CPI (Q)", color: cEmerald, text: `${fmtNum(r.AU, 2)}%` },
+    ],
+  });
+
+  // 11. Global G6 Core Comparison
+  drawChart("chart-g6-core", {
+    rows: DATA.series.g6_core,
+    leftKeys: ["US", "EA", "UK", "JP", "CA", "AU"],
+    leftOpts: { minFloor: 0, maxCeil: 4.5 },
+    refLines: [{ value: 2.0, color: cSlate, width: 1.3, dash: "5,4" }],
+    recessions: false,
+    lines: [
+      { key: "US", color: cBlue, width: 2.2, connectNulls: true },
+      { key: "EA", color: cCyan, width: 2.0, connectNulls: true },
+      { key: "UK", color: cRose, width: 2.0, connectNulls: true },
+      { key: "JP", color: cAmber, width: 2.0, connectNulls: true },
+      { key: "CA", color: cViolet, width: 1.9, connectNulls: true },
+      { key: "AU", color: cEmerald, width: 1.9, connectNulls: true },
+    ],
+    tooltip: r => [
+      { label: "US Core CPI", color: cBlue, text: `${fmtNum(r.US, 2)}%` },
+      { label: "Eurozone Core HICP", color: cCyan, text: `${fmtNum(r.EA, 2)}%` },
+      { label: "UK Core CPI", color: cRose, text: `${fmtNum(r.UK, 2)}%` },
+      { label: "Japan Core (ex-Fresh)", color: cAmber, text: `${fmtNum(r.JP, 2)}%` },
+      { label: "Canada CPI-Trim", color: cViolet, text: `${fmtNum(r.CA, 2)}%` },
+      { label: "Australia Trimmed (Q)", color: cEmerald, text: `${fmtNum(r.AU, 2)}%` },
+    ],
+  });
+
+  // 12. Global G6 Surprise Bars & Mini Country Grid
+  drawG6SurpriseBars("chart-g6-surprises");
+  renderG6MiniCards();
+}
+
+function renderFooter() {
+  const m = DATA.meta;
+  const srcList = Object.entries(m.sources).map(([k, v]) => `<b>${k}</b>: ${v.latest || "OK"}`).join(" · ");
+  document.getElementById("verifyBar").innerHTML = `
+    <div>
+      <b>Official Data Verification:</b> ${srcList}<br>
+      <span style="color:var(--text-dim)">Surprise methodology: US Headline/Core CPI &amp; PCE compare actual releases against final pre-release Cleveland Fed Inflation Nowcasts; US sub-components compare latest MoM against trailing 6M avg; G6 economies compare latest Headline &amp; Core YoY against prior 3-period averages.</span>
+    </div>
+    <div><span class="pill pill-ok">Zero-CDN · Self-Contained SVG</span></div>
+  `;
+  document.getElementById("seriesTags").innerHTML = Object.entries(m.fred_series).map(([id, info]) =>
+    `<span class="series-tag" title="${info.name} (${info.first_date} to ${info.last_date}, ${info.count} obs)">${id}: ${info.last_date || "—"}</span>`
+  ).join("");
+}
+
+function exportCsv() {
+  const byDate = new Map();
+  const merge = (rows, mapper) => {
+    for (const r of filterRows(rows)) {
+      if (!byDate.has(r.date)) byDate.set(r.date, { date: r.date });
+      Object.assign(byDate.get(r.date), mapper(r));
+    }
+  };
+  merge(DATA.series.us_headline_core, r => ({
+    us_cpi_yoy: r.cpi_yoy, us_cpi_mom: r.cpi_mom, us_core_cpi_yoy: r.core_cpi_yoy, us_core_cpi_saar3: r.core_cpi_saar3,
+    us_pce_yoy: r.pce_yoy, us_core_pce_yoy: r.core_pce_yoy, us_core_pce_saar3: r.core_pce_saar3,
+    us_ppi_yoy: r.ppi_yoy, us_core_ppi_yoy: r.core_ppi_yoy,
+  }));
+  merge(DATA.series.us_components, r => ({
+    us_core_goods_yoy: r.core_goods_yoy, us_core_services_yoy: r.core_services_yoy,
+  }));
+  merge(DATA.series.us_shelter, r => ({
+    us_shelter_yoy: r.shelter_yoy, us_supercore_yoy: r.supercore_yoy,
+  }));
+  merge(DATA.series.us_underlying, r => ({
+    us_dallas_trim_pce: r.dallas_trim_pce_12m, us_cleve_trim_cpi: r.cleve_trim_cpi_yoy,
+    us_cleve_med_cpi: r.cleve_med_cpi_yoy, us_atlanta_sticky: r.atlanta_sticky_core,
+  }));
+  merge(DATA.series.g6_headline, r => ({
+    ea_hicp_yoy: r.EA, uk_cpi_yoy: r.UK, jp_cpi_yoy: r.JP, ca_cpi_yoy: r.CA, au_cpi_yoy: r.AU,
+  }));
+  merge(DATA.series.g6_core, r => ({
+    ea_core_yoy: r.EA, uk_core_yoy: r.UK, jp_core_yoy: r.JP, ca_trim_yoy: r.CA, au_trim_yoy: r.AU,
+  }));
+
+  const cols = [
+    "date","us_cpi_yoy","us_cpi_mom","us_core_cpi_yoy","us_core_cpi_saar3",
+    "us_pce_yoy","us_core_pce_yoy","us_core_pce_saar3","us_ppi_yoy","us_core_ppi_yoy",
+    "us_core_goods_yoy","us_core_services_yoy","us_shelter_yoy","us_supercore_yoy",
+    "us_dallas_trim_pce","us_cleve_trim_cpi","us_cleve_med_cpi","us_atlanta_sticky",
+    "ea_hicp_yoy","ea_core_yoy","uk_cpi_yoy","uk_core_yoy","jp_cpi_yoy","jp_core_yoy",
+    "ca_cpi_yoy","ca_trim_yoy","au_cpi_yoy","au_trim_yoy"
+  ];
+  const sorted = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  const lines = [cols.join(",")];
+  for (const row of sorted) {
+    lines.push(cols.map(c => (row[c] === undefined || row[c] === null) ? "" : row[c]).join(","));
+  }
+  const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `us_global_inflation_${state.range.toLowerCase()}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+// Wire controls
+document.getElementById("rangeGroup").addEventListener("click", evt => {
+  const btn = evt.target.closest("button[data-range]");
+  if (!btn) return;
+  state.range = btn.dataset.range;
+  document.querySelectorAll("#rangeGroup button").forEach(b => b.classList.toggle("active", b === btn));
+  renderAllCharts();
+});
+
+document.getElementById("clampToggle").addEventListener("click", evt => {
+  state.clampSpike = !state.clampSpike;
+  const btn = evt.currentTarget;
+  btn.classList.toggle("active", state.clampSpike);
+  btn.textContent = `Clamp 2021–22 Peak: ${state.clampSpike ? "ON" : "OFF"}`;
+  renderAllCharts();
+});
+
+document.getElementById("themeToggle").addEventListener("click", () => {
+  state.theme = state.theme === "dark" ? "light" : "dark";
+  applyTheme();
+  renderAllCharts();
+});
+
+document.getElementById("csvExport").addEventListener("click", exportCsv);
+
+document.getElementById("navTabs").addEventListener("click", evt => {
+  const btn = evt.target.closest("button[data-view]");
+  if (!btn) return;
+  state.view = btn.dataset.view;
+  document.querySelectorAll("#navTabs .nav-tab").forEach(b => b.classList.toggle("active", b === btn));
+  document.querySelectorAll(".section-block").forEach(sec => {
+    sec.classList.toggle("hidden", state.view !== "all" && sec.dataset.section !== state.view);
+  });
+  setTimeout(renderAllCharts, 20);
+});
+
+function wireToggle(id, stateKey, attr) {
+  document.getElementById(id).addEventListener("click", evt => {
+    const btn = evt.target.closest(`button[data-${attr}]`);
+    if (!btn) return;
+    state[stateKey] = btn.dataset[attr];
+    document.querySelectorAll(`#${id} button`).forEach(b => b.classList.toggle("active", b === btn));
+    renderAllCharts();
+  });
+}
+wireToggle("cpiSurpToggle", "cpiSurpMode", "mode");
+wireToggle("pceSurpToggle", "pceSurpMode", "mode");
+wireToggle("momMetricToggle", "momMetric", "metric");
+wireToggle("gsModeToggle", "gsMode", "mode");
+wireToggle("shltModeToggle", "shltMode", "mode");
+
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(renderAllCharts, 120);
+});
+
+applyTheme();
+renderHeaderAndKpis();
+renderScorecards();
+renderAllCharts();
+renderFooter();
+</script>
+</body>
+</html>
+"""
+
+
+def render_html(dataset: Dict[str, Any]) -> str:
+    payload = json.dumps(dataset, separators=(",", ":"), ensure_ascii=False)
+    payload = payload.replace("</", "<\\/")
+    return HTML_TEMPLATE.replace("__INFLATION_DATA_JSON__", payload)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Fetch live US & G6 inflation data and build dashboard.")
+    parser.add_argument("--start-date", default=START_DATE, help="Observation start date (YYYY-MM-DD)")
+    parser.add_argument("--out-dir", default=".", help="Output directory (default: current directory)")
+    parser.add_argument("--timeout", type=int, default=35, help="Per-request HTTP timeout in seconds")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir).resolve()
+    data_dir = out_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    fred_raw: Dict[str, List[Tuple[str, float]]] = {}
+    fred_transports: Dict[str, str] = {}
+    source_status: Dict[str, Dict[str, Any]] = {}
+
+    print(f"[1/7] Fetching {len(FRED_SERIES)} US FRED series from {args.start_date}...")
+    for sid in FRED_SERIES:
+        url = FRED_CSV_URL.format(series_id=sid, start_date=args.start_date)
+        csv_text, transport = fetch_text(url, timeout=args.timeout, label=f"FRED:{sid}")
+        rows = parse_fred_csv(csv_text)
+        if not rows:
+            raise RuntimeError(f"FRED series {sid} returned zero valid observations.")
+        fred_raw[sid] = rows
+        fred_transports[sid] = transport
+        print(f"  [OK] {sid:<24} {len(rows):>4} obs ({rows[0][0]} .. {rows[-1][0]}) via {transport}")
+        time.sleep(0.25)
+    source_status["FRED (US)"] = {"latest": fred_raw["CPIAUCSL"][-1][0], "series_count": len(FRED_SERIES)}
+
+    print("\n[2/7] Fetching Cleveland Fed Inflation Nowcasting (YoY & MoM)...")
+    nc_yoy_text, t_ny = fetch_text(CLEVELAND_NOWCAST_YEAR_URL, timeout=max(args.timeout, 45), label="ClevelandFed:YoY")
+    nc_mom_text, t_nm = fetch_text(CLEVELAND_NOWCAST_MONTH_URL, timeout=max(args.timeout, 45), label="ClevelandFed:MoM")
+    nowcast_yoy, nc_as_of = parse_cleveland_nowcast(nc_yoy_text)
+    nowcast_mom, _ = parse_cleveland_nowcast(nc_mom_text)
+    print(f"  [OK] Cleveland Fed Nowcasts: {len(nowcast_yoy)} months (as of {nc_as_of}) via {t_ny}/{t_nm}")
+    source_status["Cleveland Fed Nowcast"] = {"latest": nc_as_of[:10] if nc_as_of else "Live", "months": len(nowcast_yoy)}
+
+    print("\n[3/7] Fetching Eurozone HICP from Eurostat (prc_hicp_minr)...")
+    ea_url = EUROSTAT_HICP_URL.format(start_ym=args.start_date[:7])
+    ea_text, t_ea = fetch_text(ea_url, timeout=args.timeout, label="Eurostat:HICP")
+    eurostat_data = parse_eurostat_hicp(ea_text)
+    ea_hl_dates = sorted(eurostat_data.get("TOTAL", {}).get("RCH_A", {}).keys())
+    print(f"  [OK] Eurozone HICP: {len(ea_hl_dates)} months ({ea_hl_dates[0]} .. {ea_hl_dates[-1]}) via {t_ea}")
+    source_status["Eurostat (EA)"] = {"latest": ea_hl_dates[-1] if ea_hl_dates else None}
+
+    print("\n[4/7] Fetching UK CPI & Core CPI from ONS (mm23)...")
+    ons_data: Dict[str, Dict[str, float]] = {}
+    for code in ("d7g7", "dko8", "d7oe"):
+        txt, t_ons = fetch_text(ONS_CSV_URL.format(code=code), timeout=args.timeout, label=f"ONS:{code}")
+        ons_data[code] = parse_ons_mm23_csv(txt, start_date=args.start_date)
+        ds = sorted(ons_data[code].keys())
+        print(f"  [OK] ONS {code}: {len(ds)} months ({ds[0]} .. {ds[-1]}) via {t_ons}")
+    uk_latest = max(ons_data["d7g7"].keys()) if ons_data["d7g7"] else None
+    source_status["UK ONS"] = {"latest": uk_latest}
+
+    print("\n[5/7] Fetching Japan 2025-Base CPI from SBJ / e-Stat...")
+    jp_yoy_bytes, t_jpy = fetch_bytes(ESTAT_JP_YOY_URL, timeout=args.timeout, label="e-Stat:JP_YoY")
+    jp_mom_bytes, t_jpm = fetch_bytes(ESTAT_JP_SAMOM_URL, timeout=args.timeout, label="e-Stat:JP_SAMoM")
+    jp_yoy_data = parse_estat_jp_csv(
+        jp_yoy_bytes,
+        {"headline": "0001", "core_ex_fresh": "0161", "core_core": "0178"},
+        start_date=args.start_date,
+    )
+    jp_mom_data = parse_estat_jp_csv(
+        jp_mom_bytes,
+        {"headline_sa": "0901", "core_ex_fresh_sa": "0902", "core_core_sa": "0906"},
+        start_date=args.start_date,
+    )
+    jp_ds = sorted(jp_yoy_data["headline"].keys())
+    print(f"  [OK] Japan CPI: {len(jp_ds)} months ({jp_ds[0]} .. {jp_ds[-1]}) via {t_jpy}/{t_jpm}")
+    source_status["Japan SBJ/e-Stat"] = {"latest": jp_ds[-1] if jp_ds else None}
+
+    print("\n[6/7] Fetching Canada CPI & Core measures from Bank of Canada Valet...")
+    boc_text, t_boc = fetch_text(BOC_VALET_URL.format(start_date=args.start_date), timeout=args.timeout, label="BoC:Valet")
+    boc_data = parse_boc_valet(boc_text)
+    ca_ds = sorted(boc_data["STATIC_TOTALCPICHANGE"].keys())
+    print(f"  [OK] Canada CPI: {len(ca_ds)} months ({ca_ds[0]} .. {ca_ds[-1]}) via {t_boc}")
+    source_status["Bank of Canada"] = {"latest": ca_ds[-1] if ca_ds else None}
+
+    print("\n[7/7] Fetching Australia CPI from RBA Table G1 + OECD Monthly...")
+    rba_text, t_rba = fetch_text(RBA_G1_URL, timeout=args.timeout, label="RBA:G1")
+    rba_data = parse_rba_g1(rba_text, start_date=args.start_date)
+    au_q_ds = sorted(rba_data["GCPIAGYP"].keys())
+    print(f"  [OK] RBA Table G1 (Quarterly): {len(au_q_ds)} quarters ({au_q_ds[0]} .. {au_q_ds[-1]}) via {t_rba}")
+
+    oecd_aus_monthly: Dict[str, Dict[str, float]] = {"headline": {}, "core": {}}
+    try:
+        oecd_text, t_oecd = fetch_text(OECD_AUS_MONTHLY_URL, timeout=20, label="OECD:AUS_Monthly")
+        oecd_aus_monthly = parse_oecd_aus_monthly(oecd_text)
+        au_m_ds = sorted(oecd_aus_monthly["headline"].keys())
+        if au_m_ds:
+            print(f"  [OK] OECD/ABS Australia Monthly CPI: {len(au_m_ds)} months ({au_m_ds[0]} .. {au_m_ds[-1]}) via {t_oecd}")
+    except Exception as exc:
+        print(f"  [WARN] Optional OECD Monthly Australia CPI fetch failed ({exc}); continuing with RBA Table G1.")
+    au_m_latest = max(oecd_aus_monthly["headline"].keys()) if oecd_aus_monthly["headline"] else None
+    source_status["RBA / ABS (AU)"] = {"latest": au_m_latest or (au_q_ds[-1] if au_q_ds else None)}
+
+    dataset = build_dataset(
+        fred_raw=fred_raw,
+        fred_transports=fred_transports,
+        nowcast_yoy=nowcast_yoy,
+        nowcast_mom=nowcast_mom,
+        nowcast_as_of=nc_as_of,
+        eurostat_data=eurostat_data,
+        ons_data=ons_data,
+        jp_yoy_data=jp_yoy_data,
+        jp_mom_data=jp_mom_data,
+        boc_data=boc_data,
+        rba_data=rba_data,
+        oecd_aus_monthly=oecd_aus_monthly,
+        source_status=source_status,
+    )
+
+    json_path = data_dir / "inflation_data.json"
+    json_path.write_text(json.dumps(dataset, indent=2) + "\n", encoding="utf-8")
+
+    html_out = render_html(dataset)
+    index_path = out_dir / "index.html"
+    dash_path = out_dir / "us_global_inflation_dashboard.html"
+    index_path.write_text(html_out, encoding="utf-8")
+    dash_path.write_text(html_out, encoding="utf-8")
+
+    email_html = render_weekly_email_html(dataset)
+    email_path = data_dir / "weekly_email.html"
+    email_path.write_text(email_html, encoding="utf-8")
+
+    print("\nBuild complete:")
+    print(f"  - {json_path} ({json_path.stat().st_size:,} bytes)")
+    print(f"  - {index_path} ({index_path.stat().st_size:,} bytes)")
+    print(f"  - {dash_path} ({dash_path.stat().st_size:,} bytes)")
+    print(f"  - {email_path} ({email_path.stat().st_size:,} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
