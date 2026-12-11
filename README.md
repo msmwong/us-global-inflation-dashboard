@@ -6,7 +6,7 @@ A **zero-dependency Python + self-contained HTML** macroeconomic dashboard monit
 
 - **Zero external dependencies**:
   - Data pipeline (`update_dashboard.py`) uses Python 3 standard library + `curl` (HTTP/2 with HTTP/1.1 & `urllib` fallback) — zero API keys required.
-  - Self-contained zero-CDN HTML dashboards (`index.html` and `us_global_inflation_dashboard.html`) with inline SVG charts, embedded JSON data (`data/inflation_data.json`), hover crosshairs, Dark/Light mode toggle, timeframe filters (`1Y`, `3Y`, `5Y`, `10Y`, `MAX`), `Clamp 2021–22 Peak` Y-axis zoom toggle, and one-click CSV export.
+  - Self-contained zero-CDN HTML dashboards (`index.html` and `us_global_inflation_dashboard.html`) with inline SVG charts, embedded JSON data (`data/inflation_data.json`), hover crosshairs, Dark/Light mode toggle, timeframe filters (`1Y`, `3Y`, `5Y`, `10Y`, `MAX`), `Clamp 2021–22 Peak` Y-axis zoom toggle, on-demand refresh modal, and one-click CSV export.
 - **US Inflation Deep Dive (FRED + Cleveland Fed Nowcasting)**:
   - **Headline & Core**: Headline CPI (`CPIAUCSL`), Core CPI (`CPILFESL`), Headline PCE (`PCEPI`), Core PCE (`PCEPILFE`), Headline PPI Final Demand (`PPIFIS`), Core PPI Final Demand (`PPIFES`)
   - **Decomposition**: Headline Goods (`CUSR0000SAC`), Core Goods (`CUSR0000SACL1E`), Headline Services (`CUSR0000SAS`), Core Services (`CUSR0000SASLE`), Shelter (`CUSR0000SAH1`), OER (`CUSR0000SEHC`), Rent (`CUSR0000SEHA`), Services ex-Shelter / "Supercore" (`CUSR0000SASL2RS`)
@@ -22,22 +22,28 @@ A **zero-dependency Python + self-contained HTML** macroeconomic dashboard monit
   - **Canada**: Bank of Canada Valet API (Headline CPI, CPI-Trim, CPI-Median, CPI Index)
   - **Australia**: Reserve Bank of Australia Table G1 (Quarterly Headline & RBA Trimmed Mean) + ABS/OECD Monthly CPI latest indicator
 
-## Quick Start
+## On-Demand Refresh (Capture Newly Released Data Anytime)
 
-```bash
-python3 update_dashboard.py
-```
+You can refresh the dashboard immediately after any CPI, PCE, PPI, or G6 inflation release in **four ways**:
 
-Generates:
-- `data/inflation_data.json`
-- `data/weekly_email.html`
-- `index.html`
-- `us_global_inflation_dashboard.html`
+1. **Directly inside the Live Dashboard (`↻ Refresh Data` button in header)**:
+   - **One-Click Cloud Refresh**: Save a fine-grained GitHub token once in your browser (`Actions: Read and write` scoped only to this repo) and click **Trigger Live Refresh Now**. The dashboard dispatches GitHub Actions, polls live run status (~25–40s), and **hot-reloads the newly committed `inflation_data.json` straight into the page** with zero cache lag.
+   - **Zero-Token Pull Latest**: Click **Pull Latest Published Data** anytime (even from a saved or emailed standalone HTML copy) to fetch the latest dataset from GitHub and update all charts in place, or click **Open GitHub Actions ↗** to trigger manually in GitHub's web UI.
+2. **Local Interactive Server (`python3 update_dashboard.py --serve`)**:
+   - Starts a zero-dependency local server on `http://127.0.0.1:8765/` with a live `POST /api/refresh` endpoint. The `↻ Refresh Data` modal auto-detects it and refreshes all 7 official feeds directly from your machine.
+3. **One-Command CLI**:
+   ```bash
+   # Trigger & watch GitHub Actions remotely
+   ./scripts/refresh_now.sh --remote --reason "US Nov CPI release"
+
+   # Or run locally and push to GitHub
+   ./scripts/refresh_now.sh --push --reason "US Nov CPI release"
+   ```
+4. **GitHub Actions UI**: Go to **Actions → Weekly US & Global Inflation Update → Run workflow** (with optional `send_email` toggle and `reason` note).
 
 ## Weekly Automation (Monday 08:00 AM HKT)
 
-### GitHub Actions (Included)
-[`.github/workflows/weekly-update.yml`](.github/workflows/weekly-update.yml) runs automatically every **Monday at 00:00 UTC (08:00 AM Hong Kong Time)** (`0 0 * * 1`) and supports manual `workflow_dispatch`. It refreshes all live feeds, rebuilds the dashboards and email digest, commits/pushes to `main` (auto-updating GitHub Pages), and sends the weekly HTML summary email + attached dashboard via `scripts/send_email.py`.
+[`.github/workflows/weekly-update.yml`](.github/workflows/weekly-update.yml) runs automatically every **Monday at 00:00 UTC (08:00 AM Hong Kong Time)** (`0 0 * * 1`). It refreshes all live feeds, rebuilds the dashboards and email digest, publishes a summary table, commits/pushes to `main` (auto-updating GitHub Pages), and sends the weekly HTML summary email + attached dashboard via `scripts/send_email.py`.
 
 To enable automated email delivery from GitHub Actions, add these **Repository Secrets** (`Settings → Secrets and variables → Actions`):
 - `GMAIL_USER`: Sender Gmail address (e.g., `msmwongai@gmail.com`)

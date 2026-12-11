@@ -29,18 +29,23 @@ import argparse
 import csv
 import datetime as dt
 import html as html_lib
+import http.server
 import io
 import json
 import math
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 START_DATE = "2004-01-01"
+REPO_OWNER = "msmwong"
+REPO_NAME = "us-global-inflation-dashboard"
+WORKFLOW_FILE = "weekly-update.yml"
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start_date}"
 CLEVELAND_NOWCAST_YEAR_URL = (
     "https://www.clevelandfed.org/-/media/files/webcharts/inflationnowcasting/nowcast_year.json"
@@ -67,7 +72,7 @@ OECD_AUS_MONTHLY_URL = (
     "https://sdmx.oecd.org/public/rest/data/OECD.SDD.TPS,DSD_PRICES@DF_PRICES_ALL,1.0/"
     "AUS.M.N.CPI.PA._T+_TXCP01_NRG.N.GY?startPeriod=2024-01&format=csvfile"
 )
-DASHBOARD_URL = "https://msmwong.github.io/us-global-inflation-dashboard/"
+DASHBOARD_URL = f"https://{REPO_OWNER}.github.io/{REPO_NAME}/"
 
 FRED_SERIES: Dict[str, Dict[str, str]] = {
     "CPIAUCSL": {"name": "US Headline CPI (All Items, SA)", "units": "Index", "freq": "Monthly"},
@@ -1293,6 +1298,9 @@ def build_dataset(
             "generated_at_hkt": now_hkt.strftime("%Y-%m-%d %H:%M HKT"),
             "start_date": START_DATE,
             "dashboard_url": DASHBOARD_URL,
+            "repo_owner": REPO_OWNER,
+            "repo_name": REPO_NAME,
+            "workflow_file": WORKFLOW_FILE,
             "sources": source_status,
             "fred_series": {
                 sid: {
@@ -2012,6 +2020,170 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-radius: 5px;
     color: var(--text-muted);
   }
+  .ctrl-btn.primary {
+    border-color: rgba(56, 189, 248, 0.55);
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--accent);
+  }
+  .ctrl-btn.primary:hover {
+    background: rgba(56, 189, 248, 0.24);
+  }
+  .spin { display: inline-block; animation: spin 0.9s linear infinite; }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    background: rgba(6, 10, 18, 0.72);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-panel {
+    width: 100%;
+    max-width: 560px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 15px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elev);
+  }
+  .modal-title { font-size: 1rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .modal-close {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 1rem;
+    line-height: 1;
+  }
+  .modal-close:hover { color: var(--text); background: var(--bg-hover); }
+  .modal-body {
+    padding: 16px 18px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-height: 80vh;
+    overflow-y: auto;
+  }
+  .refresh-box {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .refresh-box-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.84rem;
+    font-weight: 700;
+  }
+  .refresh-desc { font-size: 0.77rem; color: var(--text-muted); line-height: 1.45; }
+  .field-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .text-input {
+    flex: 1;
+    min-width: 180px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 0.79rem;
+    font-family: inherit;
+  }
+  .text-input:focus { outline: none; border-color: var(--accent); }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .status-log {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.73rem;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 11px;
+    color: var(--text-muted);
+    line-height: 1.5;
+    display: none;
+  }
+  .status-log.visible { display: block; }
+  .status-log a { color: var(--accent); text-decoration: none; }
+  .status-log a:hover { text-decoration: underline; }
+  .action-btn {
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    text-decoration: none;
+    transition: opacity 0.15s;
+  }
+  .action-btn:hover { opacity: 0.9; }
+  .action-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .action-btn.secondary {
+    background: var(--bg-card);
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  .action-btn.secondary:hover { background: var(--bg-hover); opacity: 1; }
+  .pat-details summary {
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--accent);
+    cursor: pointer;
+    user-select: none;
+  }
+  .pat-details[open] summary { margin-bottom: 8px; }
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 1100;
+    background: var(--bg-card);
+    border: 1px solid var(--emerald);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 10px 15px;
+    font-size: 0.81rem;
+    font-weight: 600;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    display: none;
+    max-width: 380px;
+  }
+  .toast.error { border-color: var(--rose); }
+  .toast.show { display: block; }
 </style>
 </head>
 <body>
@@ -2037,6 +2209,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </button>
       <button class="ctrl-btn" id="csvExport" title="Download visible dataset as CSV">
         Export CSV
+      </button>
+      <button class="ctrl-btn primary" id="refreshOpenBtn" title="Fetch newly released inflation data on demand">
+        <span id="refreshBtnIcon">&#8635;</span> Refresh Data
       </button>
     </div>
   </header>
@@ -2300,9 +2475,77 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </div>
 
 <div class="tooltip" id="tooltip"></div>
+<div class="toast" id="toast"></div>
+
+<div class="modal-backdrop" id="refreshModal" role="dialog" aria-modal="true" aria-labelledby="refreshModalTitle">
+  <div class="modal-panel">
+    <div class="modal-head">
+      <div class="modal-title" id="refreshModalTitle">&#8635; On-Demand Data Refresh</div>
+      <button class="modal-close" id="refreshCloseBtn" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="refresh-box" id="localServerBox" style="display:none;border-color:var(--emerald);">
+        <div class="refresh-box-head">
+          <span>Local Live Pipeline Detected</span>
+          <span class="pill pill-ok">Ready</span>
+        </div>
+        <div class="refresh-desc">Connected to local <code>update_dashboard.py --serve</code>. Click below to fetch all 7 official sources immediately and hot-reload charts in place.</div>
+        <div class="field-row">
+          <button class="action-btn" id="localRefreshBtn">&#8635; Run Local Live Refresh Now</button>
+        </div>
+      </div>
+
+      <div class="refresh-box">
+        <div class="refresh-box-head">
+          <span>Trigger Cloud Refresh (GitHub Actions)</span>
+          <span class="pill pill-neutral" id="ghRunBadge">Checking...</span>
+        </div>
+        <div class="refresh-desc">
+          Runs all 7 live official feeds (FRED, Cleveland Fed, Eurostat, UK ONS, Japan e-Stat, Bank of Canada, RBA/OECD), updates GitHub Pages, and hot-reloads the fresh dataset right into this view (~25–40s).
+        </div>
+        <div class="field-row">
+          <input type="text" class="text-input" id="refreshReason" placeholder="Optional note (e.g. US Nov CPI release)">
+        </div>
+        <label class="check-row">
+          <input type="checkbox" id="refreshSendEmail">
+          <span>Also email the refreshed weekly digest after update</span>
+        </label>
+        <details class="pat-details" id="patDetails">
+          <summary id="patSummary">Configure GitHub Access Token (one-time browser setup)</summary>
+          <div class="refresh-desc" style="margin-bottom:8px;">
+            Create a fine-grained token at <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener" style="color:var(--accent)">github.com/settings/personal-access-tokens/new</a> scoped only to <code>us-global-inflation-dashboard</code> with <b>Actions: Read and write</b>. Stored locally in your browser's <code>localStorage</code> only.
+          </div>
+          <div class="field-row">
+            <input type="password" class="text-input" id="ghPatInput" placeholder="github_pat_..." autocomplete="off">
+            <button class="action-btn secondary" id="savePatBtn" type="button">Save Token</button>
+            <button class="action-btn secondary" id="clearPatBtn" type="button">Clear</button>
+          </div>
+        </details>
+        <div class="field-row">
+          <button class="action-btn" id="triggerGhBtn">&#9889; Trigger Live Refresh Now</button>
+          <a class="action-btn secondary" id="openGhActionsLink" href="#" target="_blank" rel="noopener">Open GitHub Actions &#8599;</a>
+        </div>
+        <div class="status-log" id="refreshStatusLog"></div>
+      </div>
+
+      <div class="refresh-box">
+        <div class="refresh-box-head">
+          <span>Pull Latest Published Data (No Token Required)</span>
+          <span class="pill pill-cool" id="currentDataStamp">—</span>
+        </div>
+        <div class="refresh-desc">
+          Already triggered a refresh on GitHub or opened an emailed/saved copy? Fetch the newest committed <code>inflation_data.json</code> straight from GitHub and update all KPIs &amp; charts immediately.
+        </div>
+        <div class="field-row">
+          <button class="action-btn secondary" id="pullLatestBtn">&#8635; Pull Latest Published Data</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 
 <script>
-const DATA = __INFLATION_DATA_JSON__;
+let DATA = __INFLATION_DATA_JSON__;
 
 const state = {
   range: "5Y",
@@ -3316,11 +3559,321 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(renderAllCharts, 120);
 });
 
+function renderEverything() {
+  renderHeaderAndKpis();
+  renderScorecards();
+  renderAllCharts();
+  renderFooter();
+  const stampEl = document.getElementById("currentDataStamp");
+  if (stampEl && DATA.meta) stampEl.textContent = DATA.meta.generated_at_hkt || DATA.meta.generated_at_utc;
+}
+
+// --- On-Demand Refresh Controller ---
+const PAT_KEY = "global-inflation-gh-pat";
+const refreshState = { localApi: false, busy: false, pollTimer: null };
+
+function repoInfo() {
+  return {
+    owner: (DATA.meta && DATA.meta.repo_owner) || "msmwong",
+    repo: (DATA.meta && DATA.meta.repo_name) || "us-global-inflation-dashboard",
+    workflow: (DATA.meta && DATA.meta.workflow_file) || "weekly-update.yml",
+  };
+}
+
+function showToast(msg, isError = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.toggle("error", isError);
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 5000);
+}
+
+function setStatusLog(htmlMsg) {
+  const log = document.getElementById("refreshStatusLog");
+  log.innerHTML = htmlMsg;
+  log.classList.add("visible");
+}
+
+function setBusy(isBusy) {
+  refreshState.busy = isBusy;
+  document.getElementById("refreshBtnIcon").classList.toggle("spin", isBusy);
+  document.getElementById("triggerGhBtn").disabled = isBusy;
+  document.getElementById("pullLatestBtn").disabled = isBusy;
+  const localBtn = document.getElementById("localRefreshBtn");
+  if (localBtn) localBtn.disabled = isBusy;
+}
+
+function updatePatUi() {
+  const saved = localStorage.getItem(PAT_KEY) || "";
+  const input = document.getElementById("ghPatInput");
+  const summary = document.getElementById("patSummary");
+  input.value = saved;
+  summary.textContent = saved
+    ? "GitHub Access Token configured (stored in this browser) — click to edit"
+    : "Configure GitHub Access Token (one-time browser setup)";
+}
+
+async function detectLocalServer() {
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return;
+  try {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 1400);
+    const resp = await fetch("/api/status", { cache: "no-store", signal: ctrl.signal });
+    clearTimeout(tid);
+    if (resp.ok) {
+      const info = await resp.json();
+      if (info && info.local_refresh_server) {
+        refreshState.localApi = true;
+        document.getElementById("localServerBox").style.display = "flex";
+      }
+    }
+  } catch (_) {}
+}
+
+async function fetchLatestRunStatus() {
+  const { owner, repo, workflow } = repoInfo();
+  const badge = document.getElementById("ghRunBadge");
+  const pat = localStorage.getItem(PAT_KEY) || "";
+  const headers = { Accept: "application/vnd.github+json" };
+  if (pat) headers.Authorization = `Bearer ${pat}`;
+  try {
+    const resp = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${workflow}/runs?per_page=1`,
+      { headers, cache: "no-store" }
+    );
+    if (!resp.ok) { badge.textContent = "Status unavailable"; return null; }
+    const j = await resp.json();
+    const run = (j.workflow_runs || [])[0];
+    if (!run) { badge.textContent = "No runs yet"; return null; }
+    if (run.status === "completed") {
+      badge.className = `pill ${run.conclusion === "success" ? "pill-ok" : "pill-warn"}`;
+      badge.textContent = `Last: ${run.conclusion} (${run.updated_at.slice(0, 10)})`;
+    } else {
+      badge.className = "pill pill-cool";
+      badge.textContent = `Running: ${run.status}`;
+    }
+    return run;
+  } catch (_) {
+    badge.textContent = "Offline";
+    return null;
+  }
+}
+
+async function pullLatestPublishedData(preferGitHubSha = true) {
+  const { owner, repo } = repoInfo();
+  const pat = localStorage.getItem(PAT_KEY) || "";
+  const prevStamp = DATA.meta && DATA.meta.generated_at_utc;
+  const candidates = [];
+
+  if (preferGitHubSha) {
+    try {
+      const headers = { Accept: "application/vnd.github+json" };
+      if (pat) headers.Authorization = `Bearer ${pat}`;
+      const cResp = await fetch(
+        `https://api.github.com/repos/${owner}/${repo}/commits/main`,
+        { headers, cache: "no-store" }
+      );
+      if (cResp.ok) {
+        const cj = await cResp.json();
+        if (cj && cj.sha) {
+          candidates.push(`https://raw.githubusercontent.com/${owner}/${repo}/${cj.sha}/data/inflation_data.json`);
+        }
+      }
+    } catch (_) {}
+  }
+  candidates.push(`https://raw.githubusercontent.com/${owner}/${repo}/main/data/inflation_data.json?t=${Date.now()}`);
+  if (window.location.protocol.startsWith("http")) {
+    candidates.push(`./data/inflation_data.json?t=${Date.now()}`);
+  }
+
+  let fresh = null;
+  for (const url of candidates) {
+    try {
+      const resp = await fetch(url, { cache: "no-store" });
+      if (resp.ok) {
+        const parsed = await resp.json();
+        if (parsed && parsed.meta && parsed.series && parsed.g6) {
+          fresh = parsed;
+          break;
+        }
+      }
+    } catch (_) {}
+  }
+  if (!fresh) throw new Error("Could not fetch latest inflation_data.json from GitHub or local host.");
+
+  DATA = fresh;
+  renderEverything();
+  const newStamp = DATA.meta.generated_at_hkt || DATA.meta.generated_at_utc;
+  const changed = fresh.meta.generated_at_utc !== prevStamp;
+  const latestCpi = fmtDateShort(DATA.summary.us_cpi && DATA.summary.us_cpi.date);
+  showToast(
+    changed
+      ? `Dashboard updated (${newStamp}) · Latest US CPI: ${latestCpi}`
+      : `Already on latest published data (${newStamp}) · US CPI: ${latestCpi}`
+  );
+  return changed;
+}
+
+async function triggerGithubRefresh() {
+  const pat = (localStorage.getItem(PAT_KEY) || "").trim();
+  if (!pat) {
+    document.getElementById("patDetails").open = true;
+    setStatusLog("Please save a fine-grained GitHub token first (Actions: Read &amp; write on this repo), or click <b>Open GitHub Actions</b> to trigger manually.");
+    return;
+  }
+  const { owner, repo, workflow } = repoInfo();
+  const reason = (document.getElementById("refreshReason").value || "").trim() || "on-demand dashboard refresh";
+  const sendEmail = document.getElementById("refreshSendEmail").checked ? "true" : "false";
+
+  setBusy(true);
+  const triggeredAt = Date.now();
+  setStatusLog("Dispatching GitHub Actions workflow <code>" + workflow + "</code>...");
+
+  try {
+    const resp = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${workflow}/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${pat}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ref: "main",
+          inputs: { send_email: sendEmail, reason },
+        }),
+      }
+    );
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(`GitHub API HTTP ${resp.status}: ${txt.slice(0, 180)}`);
+    }
+    setStatusLog("Workflow dispatched! Waiting for GitHub Actions runner to start...");
+
+    // Poll until the newly triggered run completes (up to 4 minutes)
+    const deadline = Date.now() + 240000;
+    let runUrl = `https://github.com/${owner}/${repo}/actions/workflows/${workflow}`;
+    let matchedRun = null;
+
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 4000));
+      const run = await fetchLatestRunStatus();
+      const elapsed = Math.round((Date.now() - triggeredAt) / 1000);
+      if (run) {
+        const createdMs = Date.parse(run.created_at);
+        if (createdMs >= triggeredAt - 15000) {
+          matchedRun = run;
+          runUrl = run.html_url;
+        }
+      }
+      if (matchedRun) {
+        if (matchedRun.status === "completed") {
+          if (matchedRun.conclusion === "success") {
+            setStatusLog(`Workflow succeeded in ${elapsed}s (<a href="${runUrl}" target="_blank" rel="noopener">view run</a>). Hot-reloading fresh dataset...`);
+            await pullLatestPublishedData(true);
+            setStatusLog(`Done! Dashboard hot-reloaded with live data (${DATA.meta.generated_at_hkt}). <a href="${runUrl}" target="_blank" rel="noopener">View run &#8599;</a>`);
+          } else {
+            setStatusLog(`Workflow finished with status: <b>${matchedRun.conclusion}</b>. <a href="${runUrl}" target="_blank" rel="noopener">Inspect logs &#8599;</a>`);
+            showToast(`GitHub Actions ended with ${matchedRun.conclusion}`, true);
+          }
+          setBusy(false);
+          return;
+        }
+        setStatusLog(`GitHub Actions: <b>${matchedRun.status}</b> (${elapsed}s elapsed) · <a href="${runUrl}" target="_blank" rel="noopener">watch live &#8599;</a>`);
+      } else {
+        setStatusLog(`Queued on GitHub Actions (${elapsed}s elapsed) · <a href="${runUrl}" target="_blank" rel="noopener">open runs &#8599;</a>`);
+      }
+    }
+    setStatusLog(`Still running after 4m — <a href="${runUrl}" target="_blank" rel="noopener">check GitHub Actions &#8599;</a> and click Pull Latest Published Data when done.`);
+  } catch (err) {
+    setStatusLog(`Error: ${err.message}`);
+    showToast("Refresh failed — see modal log", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function runLocalRefresh() {
+  setBusy(true);
+  setStatusLog("Running local <code>update_dashboard.py</code> pipeline across all 7 official feeds (~20–35s)...");
+  try {
+    const resp = await fetch("/api/refresh", { method: "POST", cache: "no-store" });
+    const payload = await resp.json();
+    if (!resp.ok || !payload.ok) {
+      throw new Error(payload.error || `HTTP ${resp.status}`);
+    }
+    DATA = payload.dataset;
+    renderEverything();
+    setStatusLog(`Local refresh complete (${DATA.meta.generated_at_hkt})! All charts &amp; scorecards updated.`);
+    showToast(`Refreshed locally! Latest US CPI: ${fmtDateShort(DATA.summary.us_cpi && DATA.summary.us_cpi.date)}`);
+  } catch (err) {
+    setStatusLog(`Local refresh error: ${err.message}`);
+    showToast("Local refresh failed", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+function openRefreshModal() {
+  const { owner, repo, workflow } = repoInfo();
+  document.getElementById("openGhActionsLink").href =
+    `https://github.com/${owner}/${repo}/actions/workflows/${workflow}`;
+  document.getElementById("currentDataStamp").textContent =
+    (DATA.meta && (DATA.meta.generated_at_hkt || DATA.meta.generated_at_utc)) || "—";
+  updatePatUi();
+  document.getElementById("refreshModal").classList.add("open");
+  detectLocalServer();
+  fetchLatestRunStatus();
+}
+
+function closeRefreshModal() {
+  document.getElementById("refreshModal").classList.remove("open");
+}
+
+document.getElementById("refreshOpenBtn").addEventListener("click", openRefreshModal);
+document.getElementById("refreshCloseBtn").addEventListener("click", closeRefreshModal);
+document.getElementById("refreshModal").addEventListener("click", evt => {
+  if (evt.target.id === "refreshModal") closeRefreshModal();
+});
+document.addEventListener("keydown", evt => {
+  if (evt.key === "Escape") closeRefreshModal();
+});
+document.getElementById("savePatBtn").addEventListener("click", () => {
+  const val = document.getElementById("ghPatInput").value.trim();
+  if (!val) { showToast("Enter a token first", true); return; }
+  localStorage.setItem(PAT_KEY, val);
+  updatePatUi();
+  document.getElementById("patDetails").open = false;
+  showToast("GitHub token saved in this browser");
+  fetchLatestRunStatus();
+});
+document.getElementById("clearPatBtn").addEventListener("click", () => {
+  localStorage.removeItem(PAT_KEY);
+  updatePatUi();
+  showToast("GitHub token cleared");
+});
+document.getElementById("triggerGhBtn").addEventListener("click", triggerGithubRefresh);
+document.getElementById("localRefreshBtn").addEventListener("click", runLocalRefresh);
+document.getElementById("pullLatestBtn").addEventListener("click", async () => {
+  setBusy(true);
+  setStatusLog("Fetching latest committed <code>inflation_data.json</code> from GitHub...");
+  try {
+    const changed = await pullLatestPublishedData(true);
+    setStatusLog(changed
+      ? `Updated to newest published data (${DATA.meta.generated_at_hkt}).`
+      : `Checked GitHub — already viewing the latest data (${DATA.meta.generated_at_hkt}).`);
+  } catch (err) {
+    setStatusLog(`Pull failed: ${err.message}`);
+    showToast("Could not pull latest data", true);
+  } finally {
+    setBusy(false);
+  }
+});
+
 applyTheme();
-renderHeaderAndKpis();
-renderScorecards();
-renderAllCharts();
-renderFooter();
+renderEverything();
 </script>
 </body>
 </html>
@@ -3333,14 +3886,8 @@ def render_html(dataset: Dict[str, Any]) -> str:
     return HTML_TEMPLATE.replace("__INFLATION_DATA_JSON__", payload)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Fetch live US & G6 inflation data and build dashboard.")
-    parser.add_argument("--start-date", default=START_DATE, help="Observation start date (YYYY-MM-DD)")
-    parser.add_argument("--out-dir", default=".", help="Output directory (default: current directory)")
-    parser.add_argument("--timeout", type=int, default=35, help="Per-request HTTP timeout in seconds")
-    args = parser.parse_args()
-
-    out_dir = Path(args.out_dir).resolve()
+def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, Any]:
+    """Fetch all 7 official inflation feeds, build dataset, and write JSON/HTML/email outputs."""
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3348,74 +3895,74 @@ def main() -> int:
     fred_transports: Dict[str, str] = {}
     source_status: Dict[str, Dict[str, Any]] = {}
 
-    print(f"[1/7] Fetching {len(FRED_SERIES)} US FRED series from {args.start_date}...")
+    print(f"[1/7] Fetching {len(FRED_SERIES)} US FRED series from {start_date}...", flush=True)
     for sid in FRED_SERIES:
-        url = FRED_CSV_URL.format(series_id=sid, start_date=args.start_date)
-        csv_text, transport = fetch_text(url, timeout=args.timeout, label=f"FRED:{sid}")
+        url = FRED_CSV_URL.format(series_id=sid, start_date=start_date)
+        csv_text, transport = fetch_text(url, timeout=timeout, label=f"FRED:{sid}")
         rows = parse_fred_csv(csv_text)
         if not rows:
             raise RuntimeError(f"FRED series {sid} returned zero valid observations.")
         fred_raw[sid] = rows
         fred_transports[sid] = transport
-        print(f"  [OK] {sid:<24} {len(rows):>4} obs ({rows[0][0]} .. {rows[-1][0]}) via {transport}")
+        print(f"  [OK] {sid:<24} {len(rows):>4} obs ({rows[0][0]} .. {rows[-1][0]}) via {transport}", flush=True)
         time.sleep(0.25)
     source_status["FRED (US)"] = {"latest": fred_raw["CPIAUCSL"][-1][0], "series_count": len(FRED_SERIES)}
 
-    print("\n[2/7] Fetching Cleveland Fed Inflation Nowcasting (YoY & MoM)...")
-    nc_yoy_text, t_ny = fetch_text(CLEVELAND_NOWCAST_YEAR_URL, timeout=max(args.timeout, 45), label="ClevelandFed:YoY")
-    nc_mom_text, t_nm = fetch_text(CLEVELAND_NOWCAST_MONTH_URL, timeout=max(args.timeout, 45), label="ClevelandFed:MoM")
+    print("\n[2/7] Fetching Cleveland Fed Inflation Nowcasting (YoY & MoM)...", flush=True)
+    nc_yoy_text, t_ny = fetch_text(CLEVELAND_NOWCAST_YEAR_URL, timeout=max(timeout, 45), label="ClevelandFed:YoY")
+    nc_mom_text, t_nm = fetch_text(CLEVELAND_NOWCAST_MONTH_URL, timeout=max(timeout, 45), label="ClevelandFed:MoM")
     nowcast_yoy, nc_as_of = parse_cleveland_nowcast(nc_yoy_text)
     nowcast_mom, _ = parse_cleveland_nowcast(nc_mom_text)
-    print(f"  [OK] Cleveland Fed Nowcasts: {len(nowcast_yoy)} months (as of {nc_as_of}) via {t_ny}/{t_nm}")
+    print(f"  [OK] Cleveland Fed Nowcasts: {len(nowcast_yoy)} months (as of {nc_as_of}) via {t_ny}/{t_nm}", flush=True)
     source_status["Cleveland Fed Nowcast"] = {"latest": nc_as_of[:10] if nc_as_of else "Live", "months": len(nowcast_yoy)}
 
-    print("\n[3/7] Fetching Eurozone HICP from Eurostat (prc_hicp_minr)...")
-    ea_url = EUROSTAT_HICP_URL.format(start_ym=args.start_date[:7])
-    ea_text, t_ea = fetch_text(ea_url, timeout=args.timeout, label="Eurostat:HICP")
+    print("\n[3/7] Fetching Eurozone HICP from Eurostat (prc_hicp_minr)...", flush=True)
+    ea_url = EUROSTAT_HICP_URL.format(start_ym=start_date[:7])
+    ea_text, t_ea = fetch_text(ea_url, timeout=timeout, label="Eurostat:HICP")
     eurostat_data = parse_eurostat_hicp(ea_text)
     ea_hl_dates = sorted(eurostat_data.get("TOTAL", {}).get("RCH_A", {}).keys())
-    print(f"  [OK] Eurozone HICP: {len(ea_hl_dates)} months ({ea_hl_dates[0]} .. {ea_hl_dates[-1]}) via {t_ea}")
+    print(f"  [OK] Eurozone HICP: {len(ea_hl_dates)} months ({ea_hl_dates[0]} .. {ea_hl_dates[-1]}) via {t_ea}", flush=True)
     source_status["Eurostat (EA)"] = {"latest": ea_hl_dates[-1] if ea_hl_dates else None}
 
-    print("\n[4/7] Fetching UK CPI & Core CPI from ONS (mm23)...")
+    print("\n[4/7] Fetching UK CPI & Core CPI from ONS (mm23)...", flush=True)
     ons_data: Dict[str, Dict[str, float]] = {}
     for code in ("d7g7", "dko8", "d7oe"):
-        txt, t_ons = fetch_text(ONS_CSV_URL.format(code=code), timeout=args.timeout, label=f"ONS:{code}")
-        ons_data[code] = parse_ons_mm23_csv(txt, start_date=args.start_date)
+        txt, t_ons = fetch_text(ONS_CSV_URL.format(code=code), timeout=timeout, label=f"ONS:{code}")
+        ons_data[code] = parse_ons_mm23_csv(txt, start_date=start_date)
         ds = sorted(ons_data[code].keys())
-        print(f"  [OK] ONS {code}: {len(ds)} months ({ds[0]} .. {ds[-1]}) via {t_ons}")
+        print(f"  [OK] ONS {code}: {len(ds)} months ({ds[0]} .. {ds[-1]}) via {t_ons}", flush=True)
     uk_latest = max(ons_data["d7g7"].keys()) if ons_data["d7g7"] else None
     source_status["UK ONS"] = {"latest": uk_latest}
 
-    print("\n[5/7] Fetching Japan 2025-Base CPI from SBJ / e-Stat...")
-    jp_yoy_bytes, t_jpy = fetch_bytes(ESTAT_JP_YOY_URL, timeout=args.timeout, label="e-Stat:JP_YoY")
-    jp_mom_bytes, t_jpm = fetch_bytes(ESTAT_JP_SAMOM_URL, timeout=args.timeout, label="e-Stat:JP_SAMoM")
+    print("\n[5/7] Fetching Japan 2025-Base CPI from SBJ / e-Stat...", flush=True)
+    jp_yoy_bytes, t_jpy = fetch_bytes(ESTAT_JP_YOY_URL, timeout=timeout, label="e-Stat:JP_YoY")
+    jp_mom_bytes, t_jpm = fetch_bytes(ESTAT_JP_SAMOM_URL, timeout=timeout, label="e-Stat:JP_SAMoM")
     jp_yoy_data = parse_estat_jp_csv(
         jp_yoy_bytes,
         {"headline": "0001", "core_ex_fresh": "0161", "core_core": "0178"},
-        start_date=args.start_date,
+        start_date=start_date,
     )
     jp_mom_data = parse_estat_jp_csv(
         jp_mom_bytes,
         {"headline_sa": "0901", "core_ex_fresh_sa": "0902", "core_core_sa": "0906"},
-        start_date=args.start_date,
+        start_date=start_date,
     )
     jp_ds = sorted(jp_yoy_data["headline"].keys())
-    print(f"  [OK] Japan CPI: {len(jp_ds)} months ({jp_ds[0]} .. {jp_ds[-1]}) via {t_jpy}/{t_jpm}")
+    print(f"  [OK] Japan CPI: {len(jp_ds)} months ({jp_ds[0]} .. {jp_ds[-1]}) via {t_jpy}/{t_jpm}", flush=True)
     source_status["Japan SBJ/e-Stat"] = {"latest": jp_ds[-1] if jp_ds else None}
 
-    print("\n[6/7] Fetching Canada CPI & Core measures from Bank of Canada Valet...")
-    boc_text, t_boc = fetch_text(BOC_VALET_URL.format(start_date=args.start_date), timeout=args.timeout, label="BoC:Valet")
+    print("\n[6/7] Fetching Canada CPI & Core measures from Bank of Canada Valet...", flush=True)
+    boc_text, t_boc = fetch_text(BOC_VALET_URL.format(start_date=start_date), timeout=timeout, label="BoC:Valet")
     boc_data = parse_boc_valet(boc_text)
     ca_ds = sorted(boc_data["STATIC_TOTALCPICHANGE"].keys())
-    print(f"  [OK] Canada CPI: {len(ca_ds)} months ({ca_ds[0]} .. {ca_ds[-1]}) via {t_boc}")
+    print(f"  [OK] Canada CPI: {len(ca_ds)} months ({ca_ds[0]} .. {ca_ds[-1]}) via {t_boc}", flush=True)
     source_status["Bank of Canada"] = {"latest": ca_ds[-1] if ca_ds else None}
 
-    print("\n[7/7] Fetching Australia CPI from RBA Table G1 + OECD Monthly...")
-    rba_text, t_rba = fetch_text(RBA_G1_URL, timeout=args.timeout, label="RBA:G1")
-    rba_data = parse_rba_g1(rba_text, start_date=args.start_date)
+    print("\n[7/7] Fetching Australia CPI from RBA Table G1 + OECD Monthly...", flush=True)
+    rba_text, t_rba = fetch_text(RBA_G1_URL, timeout=timeout, label="RBA:G1")
+    rba_data = parse_rba_g1(rba_text, start_date=start_date)
     au_q_ds = sorted(rba_data["GCPIAGYP"].keys())
-    print(f"  [OK] RBA Table G1 (Quarterly): {len(au_q_ds)} quarters ({au_q_ds[0]} .. {au_q_ds[-1]}) via {t_rba}")
+    print(f"  [OK] RBA Table G1 (Quarterly): {len(au_q_ds)} quarters ({au_q_ds[0]} .. {au_q_ds[-1]}) via {t_rba}", flush=True)
 
     oecd_aus_monthly: Dict[str, Dict[str, float]] = {"headline": {}, "core": {}}
     try:
@@ -3423,9 +3970,9 @@ def main() -> int:
         oecd_aus_monthly = parse_oecd_aus_monthly(oecd_text)
         au_m_ds = sorted(oecd_aus_monthly["headline"].keys())
         if au_m_ds:
-            print(f"  [OK] OECD/ABS Australia Monthly CPI: {len(au_m_ds)} months ({au_m_ds[0]} .. {au_m_ds[-1]}) via {t_oecd}")
+            print(f"  [OK] OECD/ABS Australia Monthly CPI: {len(au_m_ds)} months ({au_m_ds[0]} .. {au_m_ds[-1]}) via {t_oecd}", flush=True)
     except Exception as exc:
-        print(f"  [WARN] Optional OECD Monthly Australia CPI fetch failed ({exc}); continuing with RBA Table G1.")
+        print(f"  [WARN] Optional OECD Monthly Australia CPI fetch failed ({exc}); continuing with RBA Table G1.", flush=True)
     au_m_latest = max(oecd_aus_monthly["headline"].keys()) if oecd_aus_monthly["headline"] else None
     source_status["RBA / ABS (AU)"] = {"latest": au_m_latest or (au_q_ds[-1] if au_q_ds else None)}
 
@@ -3458,11 +4005,86 @@ def main() -> int:
     email_path = data_dir / "weekly_email.html"
     email_path.write_text(email_html, encoding="utf-8")
 
-    print("\nBuild complete:")
-    print(f"  - {json_path} ({json_path.stat().st_size:,} bytes)")
-    print(f"  - {index_path} ({index_path.stat().st_size:,} bytes)")
-    print(f"  - {dash_path} ({dash_path.stat().st_size:,} bytes)")
-    print(f"  - {email_path} ({email_path.stat().st_size:,} bytes)")
+    print("\nBuild complete:", flush=True)
+    print(f"  - {json_path} ({json_path.stat().st_size:,} bytes)", flush=True)
+    print(f"  - {index_path} ({index_path.stat().st_size:,} bytes)", flush=True)
+    print(f"  - {dash_path} ({dash_path.stat().st_size:,} bytes)", flush=True)
+    print(f"  - {email_path} ({email_path.stat().st_size:,} bytes)", flush=True)
+    return dataset
+
+
+def serve_dashboard(out_dir: Path, start_date: str, timeout: int, host: str = "127.0.0.1", port: int = 8765) -> int:
+    """Serve the dashboard locally with an interactive POST /api/refresh endpoint."""
+    refresh_lock = threading.Lock()
+
+    class DashboardHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *h_args: Any, **h_kwargs: Any) -> None:
+            super().__init__(*h_args, directory=str(out_dir), **h_kwargs)
+
+        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
+            body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path.split("?", 1)[0] == "/api/status":
+                self._send_json(200, {
+                    "ok": True,
+                    "local_refresh_server": True,
+                    "refreshing": refresh_lock.locked(),
+                })
+                return
+            super().do_GET()
+
+        def do_POST(self) -> None:
+            if self.path.split("?", 1)[0] != "/api/refresh":
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            if not refresh_lock.acquire(blocking=False):
+                self._send_json(409, {"ok": False, "error": "A refresh is already in progress."})
+                return
+            try:
+                dataset = run_refresh(start_date=start_date, out_dir=out_dir, timeout=timeout)
+                self._send_json(200, {"ok": True, "dataset": dataset})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            finally:
+                refresh_lock.release()
+
+    server = http.server.ThreadingHTTPServer((host, port), DashboardHandler)
+    print(f"Serving US & Global Inflation Monitor at http://{host}:{port}/", flush=True)
+    print("Click 'Refresh Data' in the header to trigger live on-demand updates (Ctrl+C to stop).", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down server.")
+    finally:
+        server.server_close()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Fetch live US & G6 inflation data and build dashboard.")
+    parser.add_argument("--start-date", default=START_DATE, help="Observation start date (YYYY-MM-DD)")
+    parser.add_argument("--out-dir", default=".", help="Output directory (default: current directory)")
+    parser.add_argument("--timeout", type=int, default=35, help="Per-request HTTP timeout in seconds")
+    parser.add_argument("--serve", action="store_true", help="Serve dashboard locally with live /api/refresh endpoint")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host for --serve (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port for --serve (default: 8765)")
+    parser.add_argument("--skip-initial-fetch", action="store_true", help="With --serve, skip fetching before starting server")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir).resolve()
+    if args.serve:
+        if not args.skip_initial_fetch and not (out_dir / "index.html").exists():
+            run_refresh(start_date=args.start_date, out_dir=out_dir, timeout=args.timeout)
+        return serve_dashboard(out_dir=out_dir, start_date=args.start_date, timeout=args.timeout, host=args.host, port=args.port)
+
+    run_refresh(start_date=args.start_date, out_dir=out_dir, timeout=args.timeout)
     return 0
 
 

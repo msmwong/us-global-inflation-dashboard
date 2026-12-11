@@ -5,6 +5,15 @@ on:
     # Every Monday at 00:00 UTC = Monday 08:00 AM Hong Kong Time (UTC+8)
     - cron: "0 0 * * 1"
   workflow_dispatch:
+    inputs:
+      send_email:
+        description: "Send refreshed email digest after updating data"
+        type: boolean
+        default: false
+      reason:
+        description: "Optional release note (e.g. US Nov CPI release)"
+        type: string
+        default: "on-demand refresh"
 
 permissions:
   contents: write
@@ -31,6 +40,30 @@ jobs:
       - name: Fetch live US & G6 inflation data and rebuild dashboard
         run: python3 update_dashboard.py
 
+      - name: Publish run summary
+        run: |
+          python3 - << 'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("data/inflation_data.json"))
+          s = d["summary"]
+          m = d["meta"]
+          print(f"## US & Global Inflation Monitor — Refreshed ({m['generated_at_hkt']})")
+          print("")
+          print("| Indicator | Latest | YoY % | MoM / QoQ | Surprise | Signal |")
+          print("|---|---:|---:|---:|---:|---|")
+          for key in ("us_cpi", "us_core_cpi", "us_core_pce", "us_core_ppi", "us_supercore"):
+              r = s[key]
+              print(f"| US {r['label']} | {r.get('date','—')[:7]} | {r.get('yoy','—')}% | {r.get('mom','—')}% | {r.get('surp_val','—')} pp | **{r['signal']['label']}** |")
+          print("")
+          print("### Global G6 Snapshot")
+          print("| Economy | Latest | Headline YoY | Core / Trimmed | Signal |")
+          print("|---|---:|---:|---:|---|")
+          for code in ("US", "EA", "UK", "JP", "CA", "AU"):
+              c = d["g6"][code]
+              l = c["latest"]
+              print(f"| {c['name']} | {l.get('date','—')[:7]} | {l.get('headline_yoy','—')}% | {l.get('core_yoy','—')}% | **{l['signal']['label']}** |")
+          EOF
+
       - name: Upload dashboard, data & email digest artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -43,6 +76,8 @@ jobs:
           retention-days: 30
 
       - name: Commit and push updated dashboard to main
+        env:
+          REFRESH_REASON: ${{ github.event.inputs.reason || 'weekly scheduled refresh' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -52,10 +87,11 @@ jobs:
             exit 0
           fi
           DATE_UTC=$(date -u +"%Y-%m-%d")
-          git commit -m "chore(data): weekly US & G6 inflation refresh (${DATE_UTC})"
+          git commit -m "chore(data): US & G6 inflation refresh — ${REFRESH_REASON} (${DATE_UTC})"
           git push origin main
 
-      - name: Email refreshed weekly inflation monitor (Monday 08:00 HKT)
+      - name: Email refreshed inflation monitor
+        if: github.event_name == 'schedule' || inputs.send_email == true
         env:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
