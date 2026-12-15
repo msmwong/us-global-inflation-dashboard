@@ -1,8 +1,8 @@
 {
   "meta": {
     "title": "US & Global Inflation Monitor",
-    "generated_at_utc": "2026-12-14T12:09:00Z",
-    "generated_at_hkt": "2026-12-14 20:09 HKT",
+    "generated_at_utc": "2026-12-15T14:59:04Z",
+    "generated_at_hkt": "2026-12-15 22:59 HKT",
     "start_date": "2004-01-01",
     "dashboard_url": "https://msmwong.github.io/us-global-inflation-dashboard/",
     "repo_owner": "msmwong",
@@ -14,7 +14,7 @@
         "series_count": 25
       },
       "Cleveland Fed Nowcast": {
-        "latest": "2026-12-11",
+        "latest": "2026-12-14",
         "months": 162
       },
       "Eurostat (EA)": {
@@ -27,7 +27,7 @@
         "latest": "2026-10-01"
       },
       "Bank of Canada": {
-        "latest": "2026-10-01"
+        "latest": "2026-11-01"
       },
       "RBA / ABS (AU)": {
         "latest": "2026-10-01"
@@ -227,18 +227,18 @@
         "name": "5-Year Breakeven Inflation Rate",
         "units": "Percent",
         "freq": "Daily",
-        "count": 5740,
+        "count": 5741,
         "first_date": "2004-01-02",
-        "last_date": "2026-12-11",
+        "last_date": "2026-12-14",
         "transport": "curl/http2"
       },
       "T5YIFR": {
         "name": "5Y5Y Forward Inflation Expectation Rate",
         "units": "Percent",
         "freq": "Daily",
-        "count": 5740,
+        "count": 5741,
         "first_date": "2004-01-02",
-        "last_date": "2026-12-11",
+        "last_date": "2026-12-14",
         "transport": "curl/http2"
       },
       "MICH": {
@@ -617,9 +617,9 @@
       "is_rate_only": true
     },
     "expectations": {
-      "t5yie_date": "2026-12-11",
-      "t5yie": 2.09,
-      "t5yifr_date": "2026-12-11",
+      "t5yie_date": "2026-12-14",
+      "t5yie": 2.07,
+      "t5yifr_date": "2026-12-14",
       "t5yifr": 2.09,
       "mich_date": "2026-10-01",
       "mich": 4.7
@@ -637,7 +637,7 @@
         "core_pce_mom_nc": 0.28
       }
     ],
-    "nowcast_as_of": "2026-12-11 00:00",
+    "nowcast_as_of": "2026-12-14 00:00",
     "us_pulse": {
       "upside": 8,
       "downside": 3,
@@ -645,8 +645,8 @@
     },
     "g6_pulse": {
       "upside": 3,
-      "downside": 0,
-      "inline": 3
+      "downside": 1,
+      "inline": 2
     }
   },
   "recessions": [
@@ -20277,8 +20277,8 @@
       },
       {
         "date": "2026-12-01",
-        "t5yie": 2.14,
-        "t5yifr": 2.12,
+        "t5yie": 2.13,
+        "t5yifr": 2.11,
         "mich": null
       }
     ],
@@ -26460,7 +26460,7 @@
         "EA": 3.7,
         "UK": null,
         "JP": null,
-        "CA": null,
+        "CA": 2.4,
         "AU": null
       }
     ],
@@ -28937,7 +28937,7 @@
         "EA": 2.4,
         "UK": null,
         "JP": null,
-        "CA": null,
+        "CA": 1.7,
         "AU": null
       }
     ]
@@ -41022,27 +41022,27 @@
       "freq": "Monthly",
       "core_label": "CPI-Trim",
       "latest": {
-        "date": "2026-10-01",
-        "headline_yoy": 3.1,
+        "date": "2026-11-01",
+        "headline_yoy": 2.4,
         "prev_headline_yoy": 3.1,
-        "core_yoy": 1.8,
-        "core_date": "2026-10-01",
-        "headline_mom": 0.24,
-        "headline_ma3": 3.07,
-        "core_ma3": 1.87,
-        "headline_surp": 0.07,
-        "core_surp": -0.1,
-        "composite_surp": -0.01,
-        "headline_z": -0.18,
-        "vs_target": 1.1,
+        "core_yoy": 1.7,
+        "core_date": "2026-11-01",
+        "headline_mom": -0.65,
+        "headline_ma3": 2.87,
+        "core_ma3": 1.8,
+        "headline_surp": -0.67,
+        "core_surp": -0.17,
+        "composite_surp": -0.42,
+        "headline_z": -2.43,
+        "vs_target": 0.4,
         "signal": {
-          "code": "inline",
-          "label": "In-Line",
-          "pill": "pill-neutral"
+          "code": "downside",
+          "label": "Downside",
+          "pill": "pill-ok"
         },
         "extra_monthly": {
           "label": "CPI-Median",
-          "date": "2026-10-01",
+          "date": "2026-11-01",
           "value": 2.0
         }
       },
@@ -44060,6 +44060,17 @@
           "headline_surp": 0.07,
           "core_surp": -0.1,
           "headline_z": -0.18
+        },
+        {
+          "date": "2026-11-01",
+          "headline_yoy": 2.4,
+          "core_yoy": 1.7,
+          "headline_mom": -0.65,
+          "headline_ma3": 2.87,
+          "core_ma3": 1.8,
+          "headline_surp": -0.67,
+          "core_surp": -0.17,
+          "headline_z": -2.43
         }
       ]
     },
