@@ -21,6 +21,10 @@ A **zero-dependency Python + self-contained HTML** macroeconomic dashboard monit
   - **Japan**: Statistics Bureau of Japan / e-Stat 2025-Base CPI (Headline, Core ex-Fresh Food, Core-Core ex-Fresh Food & Energy, SA MoM)
   - **Canada**: Bank of Canada Valet API (Headline CPI, CPI-Trim, CPI-Median, CPI Index)
   - **Australia**: Reserve Bank of Australia Table G1 (Quarterly Headline & RBA Trimmed Mean) + ABS/OECD Monthly CPI latest indicator
+- **Calendar & Expectations Tab** (also summarized as "Week Ahead" in the weekly email):
+  - **This Week's G6 Inflation Calendar**: live market consensus vs. prior for every inflation-related release (FairEconomy/ForexFactory weekly feed), times in HKT, with `Hotter`/`Cooler`/`In-Line` bias, economy filter chips and an "Upcoming Only" toggle.
+  - **Upcoming Major Release Schedule (next ~60 days)**: BEA release-dates API (PCE), official BLS CPI/PPI schedules, and Eurostat/ONS/SBJ/StatCan/ABS cadence, paired with Cleveland Fed nowcasts (US CPI/PCE) or live consensus where available.
+  - **Market Expectations**: TIPS breakevens (`T5YIE`, `T10YIE`, `T5YIFR`), Cleveland Fed expected inflation model (`EXPINF1YR`, `EXPINF2YR`, `EXPINF5YR`, `EXPINF10YR`) and UMich 1Y, shown as a term-structure curve plus history chart.
 
 ## On-Demand Refresh (Capture Newly Released Data Anytime)
 

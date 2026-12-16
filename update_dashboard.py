@@ -15,6 +15,8 @@ Fetches live official inflation data from:
   - Bank of Canada Valet API (Headline CPI, CPI-Trim, CPI-Median, CPI Index)
   - Reserve Bank of Australia Table G1 (Headline & Trimmed Mean CPI) +
     OECD SDMX Monthly Australia CPI indicator
+  - FairEconomy / ForexFactory Live Weekly Economic Calendar (G6 inflation consensus)
+  - BEA Official Machine-Readable Release Schedule (US PCE / Core PCE dates)
 
 Outputs:
   - data/inflation_data.json
@@ -33,6 +35,7 @@ import http.server
 import io
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -72,7 +75,42 @@ OECD_AUS_MONTHLY_URL = (
     "https://sdmx.oecd.org/public/rest/data/OECD.SDD.TPS,DSD_PRICES@DF_PRICES_ALL,1.0/"
     "AUS.M.N.CPI.PA._T+_TXCP01_NRG.N.GY?startPeriod=2024-01&format=csvfile"
 )
+FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+BEA_RELEASE_DATES_URL = "https://apps.bea.gov/API/signup/release_dates.json"
 DASHBOARD_URL = f"https://{REPO_OWNER}.github.io/{REPO_NAME}/"
+
+# Confirmed official BLS 08:30 ET release schedules (2026-2027) for US CPI and PPI
+BLS_CPI_SCHEDULE: List[Tuple[str, str]] = [
+    ("2026-12-10", "Nov 2026"),
+    ("2027-01-13", "Dec 2026"),
+    ("2027-02-11", "Jan 2027"),
+    ("2027-03-10", "Feb 2027"),
+    ("2027-04-13", "Mar 2027"),
+    ("2027-05-12", "Apr 2027"),
+    ("2027-06-10", "May 2027"),
+    ("2027-07-14", "Jun 2027"),
+    ("2027-08-11", "Jul 2027"),
+    ("2027-09-14", "Aug 2027"),
+    ("2027-10-14", "Sep 2027"),
+    ("2027-11-10", "Oct 2027"),
+    ("2027-12-10", "Nov 2027"),
+]
+
+BLS_PPI_SCHEDULE: List[Tuple[str, str]] = [
+    ("2026-12-15", "Nov 2026"),
+    ("2027-01-14", "Dec 2026"),
+    ("2027-02-12", "Jan 2027"),
+    ("2027-03-12", "Feb 2027"),
+    ("2027-04-14", "Mar 2027"),
+    ("2027-05-13", "Apr 2027"),
+    ("2027-06-11", "May 2027"),
+    ("2027-07-15", "Jun 2027"),
+    ("2027-08-12", "Jul 2027"),
+    ("2027-09-10", "Aug 2027"),
+    ("2027-10-15", "Sep 2027"),
+    ("2027-11-12", "Oct 2027"),
+    ("2027-12-15", "Nov 2027"),
+]
 
 FRED_SERIES: Dict[str, Dict[str, str]] = {
     "CPIAUCSL": {"name": "US Headline CPI (All Items, SA)", "units": "Index", "freq": "Monthly"},
@@ -97,7 +135,12 @@ FRED_SERIES: Dict[str, Dict[str, str]] = {
     "MEDCPIM158SFRBCLE": {"name": "Cleveland Fed Median CPI (1M Ann %)", "units": "Percent", "freq": "Monthly"},
     "CORESTICKM159SFRBATL": {"name": "Atlanta Fed Core Sticky CPI (YoY %)", "units": "Percent", "freq": "Monthly"},
     "T5YIE": {"name": "5-Year Breakeven Inflation Rate", "units": "Percent", "freq": "Daily"},
+    "T10YIE": {"name": "10-Year Breakeven Inflation Rate", "units": "Percent", "freq": "Daily"},
     "T5YIFR": {"name": "5Y5Y Forward Inflation Expectation Rate", "units": "Percent", "freq": "Daily"},
+    "EXPINF1YR": {"name": "Cleveland Fed 1-Year Expected Inflation", "units": "Percent", "freq": "Monthly"},
+    "EXPINF2YR": {"name": "Cleveland Fed 2-Year Expected Inflation", "units": "Percent", "freq": "Monthly"},
+    "EXPINF5YR": {"name": "Cleveland Fed 5-Year Expected Inflation", "units": "Percent", "freq": "Monthly"},
+    "EXPINF10YR": {"name": "Cleveland Fed 10-Year Expected Inflation", "units": "Percent", "freq": "Monthly"},
     "MICH": {"name": "UMich 1-Year Inflation Expectations", "units": "Percent", "freq": "Monthly"},
     "USREC": {"name": "NBER Recession Indicator", "units": "Binary", "freq": "Monthly"},
 }
@@ -712,6 +755,520 @@ def latest_pair(rows: List[Dict[str, Any]], key: str) -> Tuple[Optional[Dict[str
     return valid[-1], (valid[-2] if len(valid) >= 2 else None)
 
 
+CURRENCY_TO_G6: Dict[str, Tuple[str, str]] = {
+    "USD": ("US", "United States"),
+    "EUR": ("EA", "Eurozone"),
+    "GBP": ("UK", "United Kingdom"),
+    "JPY": ("JP", "Japan"),
+    "CAD": ("CA", "Canada"),
+    "AUD": ("AU", "Australia"),
+}
+
+INFLATION_EVENT_KEYWORDS = (
+    "cpi",
+    "ppi",
+    "pce",
+    "inflation",
+    "hicp",
+    "import price",
+    "export price",
+    "producer price",
+    "consumer price",
+    "rpi",
+    "trimmed mean",
+    "gdp price",
+)
+
+
+def _parse_pct_num(val: Optional[str]) -> Optional[float]:
+    if not val:
+        return None
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", str(val).replace(",", ""))
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return None
+
+
+def _is_us_dst(d: dt.date) -> bool:
+    """Return True if US Daylight Saving Time (EDT, UTC-4) is active on date d."""
+    # 2nd Sunday in March
+    mar1 = dt.date(d.year, 3, 1)
+    dst_start = mar1 + dt.timedelta(days=((6 - mar1.weekday()) % 7) + 7)
+    # 1st Sunday in November
+    nov1 = dt.date(d.year, 11, 1)
+    dst_end = nov1 + dt.timedelta(days=((6 - nov1.weekday()) % 7))
+    return dst_start <= d < dst_end
+
+
+def _et_to_utc(date_str: str, hour_et: int = 8, minute_et: int = 30) -> dt.datetime:
+    d = dt.date.fromisoformat(date_str)
+    offset_hours = 4 if _is_us_dst(d) else 5
+    return dt.datetime(d.year, d.month, d.day, hour_et, minute_et, tzinfo=dt.timezone.utc) + dt.timedelta(hours=offset_hours)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> dt.date:
+    """Return the n-th (1-indexed) occurrence of weekday (0=Mon..6=Sun) in year/month."""
+    first = dt.date(year, month, 1)
+    delta = (weekday - first.weekday()) % 7
+    return first + dt.timedelta(days=delta + 7 * (n - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> dt.date:
+    """Return the last occurrence of weekday (0=Mon..6=Sun) in year/month."""
+    next_m = dt.date(year + (1 if month == 12 else 0), 1 if month == 12 else month + 1, 1)
+    last_day = next_m - dt.timedelta(days=1)
+    delta = (last_day.weekday() - weekday) % 7
+    return last_day - dt.timedelta(days=delta)
+
+
+def _prev_month_label(year: int, month: int) -> Tuple[str, str]:
+    """Return (YYYY-MM-01, 'Mon YYYY') for the month preceding (year, month)."""
+    py, pm = (year - 1, 12) if month == 1 else (year, month - 1)
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    return f"{py:04d}-{pm:02d}-01", f"{months[pm - 1]} {py}"
+
+
+def _ref_label_to_iso(ref_label: str) -> Optional[str]:
+    parts = ref_label.strip().split()
+    if len(parts) != 2:
+        return None
+    m_code = MONTH_ABBR.get(parts[0][:3].upper())
+    if not m_code or not parts[1].isdigit():
+        return None
+    return f"{parts[1]}-{m_code}-01"
+
+
+def parse_ff_inflation_calendar(json_text: str, now_utc: dt.datetime) -> List[Dict[str, Any]]:
+    """Parse FairEconomy / ForexFactory weekly JSON feed for G6 inflation events & consensus."""
+    raw = json.loads(json_text)
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        ccy = str(item.get("country", "")).upper().strip()
+        if ccy not in CURRENCY_TO_G6:
+            continue
+        title = str(item.get("title", "")).strip()
+        tl = title.lower()
+        if not any(kw in tl for kw in INFLATION_EVENT_KEYWORDS):
+            continue
+        raw_dt = str(item.get("date", "")).strip()
+        if not raw_dt:
+            continue
+        try:
+            ev_dt = dt.datetime.fromisoformat(raw_dt)
+            if ev_dt.tzinfo is None:
+                ev_dt = ev_dt.replace(tzinfo=dt.timezone.utc)
+            ev_utc = ev_dt.astimezone(dt.timezone.utc)
+        except ValueError:
+            continue
+
+        ev_hkt = ev_utc + dt.timedelta(hours=8)
+        eco_code, eco_name = CURRENCY_TO_G6[ccy]
+        impact = str(item.get("impact", "Low")).strip() or "Low"
+        forecast = str(item.get("forecast", "")).strip()
+        previous = str(item.get("previous", "")).strip()
+        f_num = _parse_pct_num(forecast)
+        p_num = _parse_pct_num(previous)
+        delta = rnum(f_num - p_num, 2) if (f_num is not None and p_num is not None) else None
+
+        if delta is None:
+            bias = {"code": "na", "label": "No Consensus", "pill": "pill-neutral"}
+        elif delta >= 0.05:
+            bias = {"code": "hotter", "label": f"Hotter ({delta:+.2f})", "pill": "pill-alert"}
+        elif delta <= -0.05:
+            bias = {"code": "cooler", "label": f"Cooler ({delta:+.2f})", "pill": "pill-ok"}
+        else:
+            bias = {"code": "flat", "label": "In-Line vs Prior", "pill": "pill-neutral"}
+
+        hours_away = round((ev_utc - now_utc).total_seconds() / 3600.0, 1)
+        status = "upcoming" if ev_utc > now_utc else "released"
+        out.append(
+            {
+                "date_utc": ev_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "date_hkt": ev_hkt.strftime("%a %b %d, %H:%M HKT"),
+                "date_iso": ev_utc.strftime("%Y-%m-%d"),
+                "economy_code": eco_code,
+                "economy_name": eco_name,
+                "currency": ccy,
+                "title": title,
+                "impact": impact,
+                "forecast": forecast or "—",
+                "previous": previous or "—",
+                "forecast_num": rnum(f_num, 2),
+                "previous_num": rnum(p_num, 2),
+                "implied_delta": delta,
+                "implied_bias": bias,
+                "status": status,
+                "hours_away": hours_away,
+            }
+        )
+    out.sort(key=lambda r: (r["date_utc"], r["economy_code"], r["title"]))
+    return out
+
+
+def parse_bea_pce_dates(json_text: str) -> List[str]:
+    """Extract official BEA Personal Income and Outlays (US PCE / Core PCE) ISO UTC release timestamps."""
+    data = json.loads(json_text)
+    if not isinstance(data, dict):
+        return []
+    entry = data.get("Personal Income and Outlays", {})
+    dates = entry.get("release_dates", []) if isinstance(entry, dict) else []
+    cleaned = []
+    for ds in dates:
+        try:
+            parsed = dt.datetime.fromisoformat(str(ds).replace("Z", "+00:00"))
+            cleaned.append(parsed.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            continue
+    return sorted(set(cleaned))
+
+
+def build_upcoming_major_schedule(
+    now_utc: dt.datetime,
+    bea_pce_dates: List[str],
+    ff_events: List[Dict[str, Any]],
+    nowcast_yoy: Dict[str, Dict[str, Optional[float]]],
+    nowcast_mom: Dict[str, Dict[str, Optional[float]]],
+    g6_countries: Dict[str, Dict[str, Any]],
+    us_scorecard_by_key: Dict[str, Dict[str, Any]],
+    horizon_days: int = 65,
+) -> List[Dict[str, Any]]:
+    """Build a 60-day major G6 inflation release schedule combining official dates, consensus, and Cleveland Fed nowcasts."""
+    horizon_end = now_utc + dt.timedelta(days=horizon_days)
+    items: List[Dict[str, Any]] = []
+    seen_eco_month: set[Tuple[str, str, str]] = set()
+
+    def fmt_hkt(u: dt.datetime) -> str:
+        return (u + dt.timedelta(hours=8)).strftime("%a %b %d, %Y %H:%M HKT")
+
+    def days_away_val(u: dt.datetime) -> int:
+        return max(0, int(math.ceil((u - now_utc).total_seconds() / 86400.0)))
+
+    def fmt_actual_g6(code: str) -> str:
+        lat = g6_countries[code]["latest"]
+        hl = lat.get("headline_yoy")
+        cr = lat.get("core_yoy")
+        parts = []
+        if hl is not None:
+            parts.append(f"HL {hl:.2f}%")
+        if cr is not None:
+            parts.append(f"Core {cr:.2f}%")
+        return " / ".join(parts) if parts else "—"
+
+    # 1. Include upcoming high/medium headline/core CPI/PCE/PPI releases from this week's live consensus calendar
+    ff_by_slot: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for ev in ff_events:
+        if ev["status"] != "upcoming":
+            continue
+        tl = ev["title"].lower()
+        is_major_cpi = ("cpi" in tl or "pce" in tl or "ppi" in tl) and not any(
+            skip in tl for skip in ("trimmed", "median", "common", "tokyo", "input", "output", "rpi", "import", "export")
+        )
+        if not is_major_cpi:
+            continue
+        # Group simultaneous releases (e.g., Headline + Core CPI at exact same timestamp)
+        ff_by_slot.setdefault((ev["economy_code"], ev["date_utc"]), []).append(ev)
+
+    for (eco_code, dt_utc_str), evs in ff_by_slot.items():
+        ev_utc = dt.datetime.fromisoformat(dt_utc_str.replace("Z", "+00:00"))
+        if ev_utc > horizon_end:
+            continue
+        ev_hkt = ev_utc + dt.timedelta(hours=8)
+        ref_iso, ref_lbl = _prev_month_label(ev_utc.year, ev_utc.month)
+        # Compact expectation string from live market consensus
+        cons_bits = []
+        primary_title = evs[0]["title"]
+        for e in evs:
+            if e["forecast"] != "—":
+                short_t = e["title"].replace("Core ", "Core ").replace(" y/y", " YoY").replace(" m/m", " MoM")
+                cons_bits.append(f"{short_t}: {e['forecast']} (prior {e['previous']})")
+            if "y/y" in e["title"].lower() and "core" not in e["title"].lower():
+                primary_title = e["title"]
+        kind = "PCE" if "pce" in primary_title.lower() else ("PPI" if "ppi" in primary_title.lower() else "CPI")
+        seen_eco_month.add((eco_code, kind, ev_utc.strftime("%Y-%m")))
+        items.append(
+            {
+                "date_utc": dt_utc_str,
+                "date_hkt": fmt_hkt(ev_utc),
+                "days_away": days_away_val(ev_utc),
+                "economy_code": eco_code,
+                "economy_name": g6_countries[eco_code]["name"],
+                "release": primary_title if len(evs) == 1 else f"{g6_countries[eco_code]['name']} {kind} & Core {kind}",
+                "ref_period": ref_lbl,
+                "expectation": " · ".join(cons_bits[:3]) if cons_bits else "Consensus pending",
+                "expectation_source": "Live Market Consensus",
+                "schedule_source": "Live Calendar (Confirmed)",
+                "latest_actual": fmt_actual_g6(eco_code),
+                "impact": "High",
+            }
+        )
+
+    # 2. US PCE & Core PCE from official live BEA release_dates.json
+    pce_act = us_scorecard_by_key.get("pce", {})
+    cpce_act = us_scorecard_by_key.get("core_pce", {})
+    us_pce_actual_str = (
+        f"PCE {pce_act['yoy']:.2f}% / Core {cpce_act['yoy']:.2f}%"
+        if (pce_act.get("yoy") is not None and cpce_act.get("yoy") is not None)
+        else fmt_actual_g6("US")
+    )
+    for iso_utc in bea_pce_dates:
+        ev_utc = dt.datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
+        if not (now_utc < ev_utc <= horizon_end):
+            continue
+        if ("US", "PCE", ev_utc.strftime("%Y-%m")) in seen_eco_month:
+            continue
+        ref_iso, ref_lbl = _prev_month_label(ev_utc.year, ev_utc.month)
+        ny = nowcast_yoy.get(ref_iso, {})
+        nm = nowcast_mom.get(ref_iso, {})
+        if ny.get("core_pce_nc") is not None or ny.get("pce_nc") is not None:
+            exp_bits = []
+            if ny.get("pce_nc") is not None:
+                m_str = f" ({nm['pce_nc']:+.2f}% MoM)" if nm.get("pce_nc") is not None else ""
+                exp_bits.append(f"PCE {ny['pce_nc']:.2f}% YoY{m_str}")
+            if ny.get("core_pce_nc") is not None:
+                cm_str = f" ({nm['core_pce_nc']:+.2f}% MoM)" if nm.get("core_pce_nc") is not None else ""
+                exp_bits.append(f"Core PCE {ny['core_pce_nc']:.2f}% YoY{cm_str}")
+            exp_str = " · ".join(exp_bits)
+            exp_src = "Cleveland Fed Nowcast"
+        else:
+            exp_str = "Nowcast / consensus opens closer to release"
+            exp_src = "BEA Official Schedule"
+        seen_eco_month.add(("US", "PCE", ev_utc.strftime("%Y-%m")))
+        items.append(
+            {
+                "date_utc": iso_utc,
+                "date_hkt": fmt_hkt(ev_utc),
+                "days_away": days_away_val(ev_utc),
+                "economy_code": "US",
+                "economy_name": "United States",
+                "release": "US PCE & Core PCE Price Index (Fed Target)",
+                "ref_period": ref_lbl,
+                "expectation": exp_str,
+                "expectation_source": exp_src,
+                "schedule_source": "BEA Official API",
+                "latest_actual": us_pce_actual_str,
+                "impact": "High",
+            }
+        )
+
+    # 3. US CPI & Core CPI from confirmed BLS schedule (paired with Cleveland Fed Nowcast)
+    for rel_date_str, ref_lbl in BLS_CPI_SCHEDULE:
+        ev_utc = _et_to_utc(rel_date_str, 8, 30)
+        if not (now_utc < ev_utc <= horizon_end):
+            continue
+        if ("US", "CPI", ev_utc.strftime("%Y-%m")) in seen_eco_month:
+            continue
+        ref_iso = _ref_label_to_iso(ref_lbl) or ""
+        ny = nowcast_yoy.get(ref_iso, {})
+        nm = nowcast_mom.get(ref_iso, {})
+        if ny.get("core_cpi_nc") is not None or ny.get("cpi_nc") is not None:
+            exp_bits = []
+            if ny.get("cpi_nc") is not None:
+                m_str = f" ({nm['cpi_nc']:+.2f}% MoM)" if nm.get("cpi_nc") is not None else ""
+                exp_bits.append(f"CPI {ny['cpi_nc']:.2f}% YoY{m_str}")
+            if ny.get("core_cpi_nc") is not None:
+                cm_str = f" ({nm['core_cpi_nc']:+.2f}% MoM)" if nm.get("core_cpi_nc") is not None else ""
+                exp_bits.append(f"Core CPI {ny['core_cpi_nc']:.2f}% YoY{cm_str}")
+            exp_str = " · ".join(exp_bits)
+            exp_src = "Cleveland Fed Nowcast"
+        else:
+            exp_str = "Nowcast / consensus opens closer to release"
+            exp_src = "BLS Official Schedule"
+        seen_eco_month.add(("US", "CPI", ev_utc.strftime("%Y-%m")))
+        items.append(
+            {
+                "date_utc": ev_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "date_hkt": fmt_hkt(ev_utc),
+                "days_away": days_away_val(ev_utc),
+                "economy_code": "US",
+                "economy_name": "United States",
+                "release": "US CPI & Core CPI",
+                "ref_period": ref_lbl,
+                "expectation": exp_str,
+                "expectation_source": exp_src,
+                "schedule_source": "BLS Official Schedule",
+                "latest_actual": fmt_actual_g6("US"),
+                "impact": "High",
+            }
+        )
+
+    # 4. US PPI Final Demand from confirmed BLS schedule
+    ppi_act = us_scorecard_by_key.get("ppi", {})
+    cppi_act = us_scorecard_by_key.get("core_ppi", {})
+    us_ppi_actual_str = (
+        f"PPI {ppi_act['yoy']:.2f}% / Core {cppi_act['yoy']:.2f}%"
+        if (ppi_act.get("yoy") is not None and cppi_act.get("yoy") is not None)
+        else "—"
+    )
+    for rel_date_str, ref_lbl in BLS_PPI_SCHEDULE:
+        ev_utc = _et_to_utc(rel_date_str, 8, 30)
+        if not (now_utc < ev_utc <= horizon_end):
+            continue
+        if ("US", "PPI", ev_utc.strftime("%Y-%m")) in seen_eco_month:
+            continue
+        seen_eco_month.add(("US", "PPI", ev_utc.strftime("%Y-%m")))
+        items.append(
+            {
+                "date_utc": ev_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "date_hkt": fmt_hkt(ev_utc),
+                "days_away": days_away_val(ev_utc),
+                "economy_code": "US",
+                "economy_name": "United States",
+                "release": "US PPI & Core PPI Final Demand",
+                "ref_period": ref_lbl,
+                "expectation": "Consensus published week of release",
+                "expectation_source": "BLS Official Schedule",
+                "schedule_source": "BLS Official Schedule",
+                "latest_actual": us_ppi_actual_str,
+                "impact": "Medium",
+            }
+        )
+
+    # 5. Next-60-day recurring G6 international inflation releases (Eurostat, UK ONS, Japan SBJ, Canada StatCan, Australia ABS)
+    cur_y, cur_m = now_utc.year, now_utc.month
+    months_to_scan = []
+    for offset in range(0, 4):
+        mm = ((cur_m - 1 + offset) % 12) + 1
+        yy = cur_y + ((cur_m - 1 + offset) // 12)
+        months_to_scan.append((yy, mm))
+
+    for yy, mm in months_to_scan:
+        ym = f"{yy:04d}-{mm:02d}"
+        _, ref_lbl = _prev_month_label(yy, mm)
+
+        # Eurozone Flash HICP (early month: ~Jan 6 in Jan, else 1st Wed/Tue around day 2-4, 10:00 UTC)
+        if ("EA", "CPI", ym) not in seen_eco_month:
+            ea_day = _nth_weekday(yy, mm, 2, 1)  # 1st Wednesday
+            if mm == 1 and ea_day.day < 5:
+                ea_day = dt.date(yy, 1, 6)
+            ea_utc = dt.datetime(ea_day.year, ea_day.month, ea_day.day, 10, 0, tzinfo=dt.timezone.utc)
+            if now_utc < ea_utc <= horizon_end:
+                seen_eco_month.add(("EA", "CPI", ym))
+                items.append(
+                    {
+                        "date_utc": ea_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "date_hkt": fmt_hkt(ea_utc),
+                        "days_away": days_away_val(ea_utc),
+                        "economy_code": "EA",
+                        "economy_name": "Eurozone",
+                        "release": "Eurozone Flash HICP & Core HICP",
+                        "ref_period": ref_lbl,
+                        "expectation": "Consensus published week of release",
+                        "expectation_source": "Eurostat Cadence",
+                        "schedule_source": "Est. Eurostat Cadence",
+                        "latest_actual": fmt_actual_g6("EA"),
+                        "impact": "High",
+                    }
+                )
+
+        # UK CPI & Core CPI (3rd Wednesday, 07:00 UTC)
+        if ("UK", "CPI", ym) not in seen_eco_month:
+            uk_day = _nth_weekday(yy, mm, 2, 3)
+            uk_utc = dt.datetime(uk_day.year, uk_day.month, uk_day.day, 7, 0, tzinfo=dt.timezone.utc)
+            if now_utc < uk_utc <= horizon_end:
+                seen_eco_month.add(("UK", "CPI", ym))
+                items.append(
+                    {
+                        "date_utc": uk_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "date_hkt": fmt_hkt(uk_utc),
+                        "days_away": days_away_val(uk_utc),
+                        "economy_code": "UK",
+                        "economy_name": "United Kingdom",
+                        "release": "UK CPI & Core CPI",
+                        "ref_period": ref_lbl,
+                        "expectation": "Consensus published week of release",
+                        "expectation_source": "UK ONS Cadence",
+                        "schedule_source": "Est. ONS Cadence",
+                        "latest_actual": fmt_actual_g6("UK"),
+                        "impact": "High",
+                    }
+                )
+
+        # Japan National CPI (3rd Friday 08:30 JST = prev day 23:30 UTC)
+        if ("JP", "CPI", ym) not in seen_eco_month:
+            jp_fri = _nth_weekday(yy, mm, 4, 3)
+            if jp_fri.day < 18:
+                jp_fri += dt.timedelta(days=7)
+            jp_utc = dt.datetime(jp_fri.year, jp_fri.month, jp_fri.day, 0, 0, tzinfo=dt.timezone.utc) - dt.timedelta(minutes=30)
+            if now_utc < jp_utc <= horizon_end:
+                seen_eco_month.add(("JP", "CPI", ym))
+                items.append(
+                    {
+                        "date_utc": jp_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "date_hkt": fmt_hkt(jp_utc),
+                        "days_away": days_away_val(jp_utc),
+                        "economy_code": "JP",
+                        "economy_name": "Japan",
+                        "release": "Japan National CPI & Core CPI (ex-Fresh Food)",
+                        "ref_period": ref_lbl,
+                        "expectation": "Consensus published week of release",
+                        "expectation_source": "Japan SBJ Cadence",
+                        "schedule_source": "Est. SBJ Cadence",
+                        "latest_actual": fmt_actual_g6("JP"),
+                        "impact": "High",
+                    }
+                )
+
+        # Canada CPI & CPI-Trim (3rd Tuesday, 13:30 UTC)
+        if ("CA", "CPI", ym) not in seen_eco_month:
+            ca_tue = _nth_weekday(yy, mm, 1, 3)
+            ca_utc = dt.datetime(ca_tue.year, ca_tue.month, ca_tue.day, 13, 30, tzinfo=dt.timezone.utc)
+            if now_utc < ca_utc <= horizon_end:
+                seen_eco_month.add(("CA", "CPI", ym))
+                items.append(
+                    {
+                        "date_utc": ca_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "date_hkt": fmt_hkt(ca_utc),
+                        "days_away": days_away_val(ca_utc),
+                        "economy_code": "CA",
+                        "economy_name": "Canada",
+                        "release": "Canada CPI, CPI-Trim & CPI-Median",
+                        "ref_period": ref_lbl,
+                        "expectation": "Consensus published week of release",
+                        "expectation_source": "StatCan / BoC Cadence",
+                        "schedule_source": "Est. StatCan Cadence",
+                        "latest_actual": fmt_actual_g6("CA"),
+                        "impact": "High",
+                    }
+                )
+
+        # Australia CPI (last Wednesday of month, 00:30 UTC = 08:30 HKT; Jan/Apr/Jul/Oct includes Quarterly)
+        if ("AU", "CPI", ym) not in seen_eco_month:
+            au_wed = _last_weekday(yy, mm, 2)
+            au_utc = dt.datetime(au_wed.year, au_wed.month, au_wed.day, 0, 30, tzinfo=dt.timezone.utc)
+            if now_utc < au_utc <= horizon_end:
+                seen_eco_month.add(("AU", "CPI", ym))
+                is_q = mm in (1, 4, 7, 10)
+                q_num = {1: "Q4", 4: "Q1", 7: "Q2", 10: "Q3"}.get(mm, "")
+                q_yr = yy - 1 if mm == 1 else yy
+                rel_name = "Australia Quarterly & Monthly CPI (RBA Trimmed Mean)" if is_q else "Australia Monthly CPI Indicator"
+                items.append(
+                    {
+                        "date_utc": au_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "date_hkt": fmt_hkt(au_utc),
+                        "days_away": days_away_val(au_utc),
+                        "economy_code": "AU",
+                        "economy_name": "Australia",
+                        "release": rel_name,
+                        "ref_period": f"{q_num} {q_yr}" if is_q else ref_lbl,
+                        "expectation": "Consensus published week of release",
+                        "expectation_source": "ABS / RBA Cadence",
+                        "schedule_source": "Est. ABS Cadence",
+                        "latest_actual": fmt_actual_g6("AU"),
+                        "impact": "High",
+                    }
+                )
+
+    items.sort(key=lambda r: (r["date_utc"], r["economy_code"]))
+    return items
+
+
 def build_dataset(
     fred_raw: Dict[str, List[Tuple[str, float]]],
     fred_transports: Dict[str, str],
@@ -726,6 +1283,8 @@ def build_dataset(
     rba_data: Dict[str, Dict[str, float]],
     oecd_aus_monthly: Dict[str, Dict[str, float]],
     source_status: Dict[str, Dict[str, Any]],
+    ff_events: Optional[List[Dict[str, Any]]] = None,
+    bea_pce_dates: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     # 1. Compute full monthly US metrics for every index-based FRED series
     us_metrics: Dict[str, List[Dict[str, Any]]] = {}
@@ -859,31 +1418,50 @@ def build_dataset(
             }
         )
 
-    # 3. Inflation Expectations (monthly aggregated daily breakevens + UMich)
+    # 3. Inflation Expectations (monthly aggregated daily breakevens + Cleveland Fed Model + UMich)
     exp_monthly_t5yie: Dict[str, List[float]] = {}
+    exp_monthly_t10yie: Dict[str, List[float]] = {}
     exp_monthly_t5yifr: Dict[str, List[float]] = {}
     for d, v in fred_raw["T5YIE"]:
         exp_monthly_t5yie.setdefault(d[:7] + "-01", []).append(v)
+    for d, v in fred_raw["T10YIE"]:
+        exp_monthly_t10yie.setdefault(d[:7] + "-01", []).append(v)
     for d, v in fred_raw["T5YIFR"]:
         exp_monthly_t5yifr.setdefault(d[:7] + "-01", []).append(v)
 
     exp_dates = sorted(
-        set(exp_monthly_t5yie.keys()) | set(exp_monthly_t5yifr.keys()) | set(f_maps["MICH"].keys())
+        set(exp_monthly_t5yie.keys())
+        | set(exp_monthly_t10yie.keys())
+        | set(exp_monthly_t5yifr.keys())
+        | set(f_maps["EXPINF1YR"].keys())
+        | set(f_maps["EXPINF10YR"].keys())
+        | set(f_maps["MICH"].keys())
     )
     us_expectations_rows = []
     for d in exp_dates:
         v5 = exp_monthly_t5yie.get(d)
+        v10 = exp_monthly_t10yie.get(d)
         v55 = exp_monthly_t5yifr.get(d)
         us_expectations_rows.append(
             {
                 "date": d,
                 "t5yie": rnum(sum(v5) / len(v5), 2) if v5 else None,
+                "t10yie": rnum(sum(v10) / len(v10), 2) if v10 else None,
                 "t5yifr": rnum(sum(v55) / len(v55), 2) if v55 else None,
+                "expinf_1y": rnum(f_maps["EXPINF1YR"].get(d), 2),
+                "expinf_2y": rnum(f_maps["EXPINF2YR"].get(d), 2),
+                "expinf_5y": rnum(f_maps["EXPINF5YR"].get(d), 2),
+                "expinf_10y": rnum(f_maps["EXPINF10YR"].get(d), 2),
                 "mich": rnum(f_maps["MICH"].get(d), 2),
             }
         )
     latest_t5yie = fred_raw["T5YIE"][-1] if fred_raw["T5YIE"] else (None, None)
+    latest_t10yie = fred_raw["T10YIE"][-1] if fred_raw["T10YIE"] else (None, None)
     latest_t5yifr = fred_raw["T5YIFR"][-1] if fred_raw["T5YIFR"] else (None, None)
+    latest_exp1y = fred_raw["EXPINF1YR"][-1] if fred_raw["EXPINF1YR"] else (None, None)
+    latest_exp2y = fred_raw["EXPINF2YR"][-1] if fred_raw["EXPINF2YR"] else (None, None)
+    latest_exp5y = fred_raw["EXPINF5YR"][-1] if fred_raw["EXPINF5YR"] else (None, None)
+    latest_exp10y = fred_raw["EXPINF10YR"][-1] if fred_raw["EXPINF10YR"] else (None, None)
 
     # 4. US Surprise Series (Actual minus Pre-Release Cleveland Fed Nowcast)
     nc_dates = sorted(set(nowcast_yoy.keys()) | set(nowcast_mom.keys()))
@@ -1262,6 +1840,25 @@ def build_dataset(
 
     # Summary object for top KPI cards & email digest
     sc_by_key = {r["key"]: r for r in us_scorecard}
+    ff_list = ff_events or []
+    bea_list = bea_pce_dates or []
+    upcoming_major = build_upcoming_major_schedule(
+        now_utc=now_utc,
+        bea_pce_dates=bea_list,
+        ff_events=ff_list,
+        nowcast_yoy=nowcast_yoy,
+        nowcast_mom=nowcast_mom,
+        g6_countries=g6_countries,
+        us_scorecard_by_key=sc_by_key,
+    )
+
+    exp_curve = [
+        {"horizon": "1Y", "years": 1, "model": rnum(latest_exp1y[1], 2), "market": None, "consumer": rnum(fred_raw["MICH"][-1][1], 1) if fred_raw["MICH"] else None},
+        {"horizon": "2Y", "years": 2, "model": rnum(latest_exp2y[1], 2), "market": None, "consumer": None},
+        {"horizon": "5Y", "years": 5, "model": rnum(latest_exp5y[1], 2), "market": rnum(latest_t5yie[1], 2), "consumer": None},
+        {"horizon": "10Y", "years": 10, "model": rnum(latest_exp10y[1], 2), "market": rnum(latest_t10yie[1], 2), "consumer": None},
+    ]
+
     summary = {
         "us_cpi": sc_by_key["cpi"],
         "us_core_cpi": sc_by_key["core_cpi"],
@@ -1280,10 +1877,18 @@ def build_dataset(
         "expectations": {
             "t5yie_date": latest_t5yie[0],
             "t5yie": rnum(latest_t5yie[1], 2),
+            "t10yie_date": latest_t10yie[0],
+            "t10yie": rnum(latest_t10yie[1], 2),
             "t5yifr_date": latest_t5yifr[0],
             "t5yifr": rnum(latest_t5yifr[1], 2),
+            "expinf_date": latest_exp1y[0],
+            "expinf_1y": rnum(latest_exp1y[1], 2),
+            "expinf_2y": rnum(latest_exp2y[1], 2),
+            "expinf_5y": rnum(latest_exp5y[1], 2),
+            "expinf_10y": rnum(latest_exp10y[1], 2),
             "mich_date": fred_raw["MICH"][-1][0] if fred_raw["MICH"] else None,
             "mich": rnum(fred_raw["MICH"][-1][1], 1) if fred_raw["MICH"] else None,
+            "curve": exp_curve,
         },
         "upcoming_nowcasts": upcoming_nowcasts,
         "nowcast_as_of": nowcast_as_of,
@@ -1327,6 +1932,11 @@ def build_dataset(
             "g6_core": g6_core_compare,
         },
         "g6": g6_countries,
+        "calendar": {
+            "generated_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "this_week": ff_list,
+            "upcoming_major": upcoming_major,
+        },
     }
 
 
@@ -1336,6 +1946,7 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
     s = dataset["summary"]
     us_sc = dataset["us_scorecard"]
     g6 = dataset["g6"]
+    cal = dataset.get("calendar", {})
 
     def fmt(v: Optional[float], dec: int = 2, suffix: str = "%", signed: bool = False) -> str:
         if v is None:
@@ -1437,6 +2048,50 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
             f"</tr>"
         )
 
+    # Section 3: Upcoming Releases & Consensus Expectations (this week upcoming + next major G6 schedule)
+    cal_rows_html = []
+    upcoming_ff = [ev for ev in cal.get("this_week", []) if ev.get("status") == "upcoming"]
+    upcoming_major = cal.get("upcoming_major", [])
+    if upcoming_ff:
+        for i, ev in enumerate(upcoming_ff[:8]):
+            bg = "#ffffff" if i % 2 == 0 else "#f8fafc"
+            bias = ev.get("implied_bias", {"label": "—", "pill": "pill-neutral"})
+            cal_rows_html.append(
+                f'<tr style="background:{bg};">'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;color:#475569;white-space:nowrap;">{html_lib.escape(ev["date_hkt"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0f172a;text-align:center;">{html_lib.escape(ev["economy_code"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#0f172a;">{html_lib.escape(ev["title"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:700;color:#0284c7;">{html_lib.escape(ev["forecast"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#475569;">{html_lib.escape(ev["previous"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:center;"><span style="{badge_style(bias["pill"])}">{html_lib.escape(bias["label"])}</span></td>'
+                f"</tr>"
+            )
+    else:
+        for i, ev in enumerate(upcoming_major[:8]):
+            bg = "#ffffff" if i % 2 == 0 else "#f8fafc"
+            cal_rows_html.append(
+                f'<tr style="background:{bg};">'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;color:#475569;white-space:nowrap;">{html_lib.escape(ev["date_hkt"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0f172a;text-align:center;">{html_lib.escape(ev["economy_code"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#0f172a;">{html_lib.escape(ev["release"])} <span style="font-size:10px;color:#64748b;">({html_lib.escape(ev["ref_period"])})</span></td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#0284c7;font-weight:600;">{html_lib.escape(ev["expectation"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#475569;">{html_lib.escape(ev["latest_actual"])}</td>'
+                f'<td style="padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:center;"><span style="{badge_style("pill-cool")}">In {ev["days_away"]}d</span></td>'
+                f"</tr>"
+            )
+
+    next_us_major = [ev for ev in upcoming_major if ev["economy_code"] == "US"][:3]
+    next_us_note = ""
+    if next_us_major:
+        bits = [
+            f'<b>{html_lib.escape(ev["release"])}</b> ({html_lib.escape(ev["ref_period"])}) on {html_lib.escape(ev["date_hkt"])}: {html_lib.escape(ev["expectation"])}'
+            for ev in next_us_major
+        ]
+        next_us_note = (
+            '<div style="margin-top:8px;padding:9px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:11px;color:#334155;line-height:1.55;">'
+            '<b style="color:#0284c7;">Next Major US Releases &amp; Cleveland Fed Nowcasts:</b><br>' + "<br>".join(bits) + "</div>"
+        )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="UTF-8"><title>Weekly US &amp; Global Inflation Monitor</title></head>
@@ -1473,7 +2128,7 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
                   <td width="33%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;">
                     <div style="font-size:11px;color:#64748b;font-weight:700;text-transform:uppercase;">Market Expectations</div>
                     <div style="font-size:17px;font-weight:700;color:#0f172a;margin-top:3px;">5Y5Y {fmt(s["expectations"]["t5yifr"])}</div>
-                    <div style="font-size:12px;color:#475569;margin-top:2px;">5Y BEI: {fmt(s["expectations"]["t5yie"])} · UMich 1Y: {fmt(s["expectations"]["mich"], 1)}</div>
+                    <div style="font-size:12px;color:#475569;margin-top:2px;">5Y: {fmt(s["expectations"]["t5yie"])} · 10Y: {fmt(s["expectations"].get("t10yie"))} · 1Y Model: {fmt(s["expectations"].get("expinf_1y"))}</div>
                   </td>
                 </tr>
               </table>
@@ -1525,9 +2180,31 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
             </td>
           </tr>
 
+          {f'''<tr>
+            <td style="padding:10px 26px 14px;">
+              <h2 style="margin:0 0 10px;font-size:15px;color:#0f172a;border-bottom:2px solid #0284c7;padding-bottom:5px;">3. Week Ahead — Upcoming Inflation Releases &amp; Market Expectations</h2>
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:12px;border:1px solid #e2e8f0;">
+                <thead>
+                  <tr style="background:#f1f5f9;color:#475569;text-transform:uppercase;font-size:10px;letter-spacing:0.04em;">
+                    <th style="padding:8px 8px;text-align:left;border-bottom:1px solid #cbd5e1;">Release Time (HKT)</th>
+                    <th style="padding:8px 6px;text-align:center;border-bottom:1px solid #cbd5e1;">Econ</th>
+                    <th style="padding:8px 8px;text-align:left;border-bottom:1px solid #cbd5e1;">Release</th>
+                    <th style="padding:8px 8px;text-align:right;border-bottom:1px solid #cbd5e1;">Consensus / Est.</th>
+                    <th style="padding:8px 8px;text-align:right;border-bottom:1px solid #cbd5e1;">Prior</th>
+                    <th style="padding:8px 6px;text-align:center;border-bottom:1px solid #cbd5e1;">Expectation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {"".join(cal_rows_html)}
+                </tbody>
+              </table>
+              {next_us_note}
+            </td>
+          </tr>''' if cal_rows_html else ''}
+
           <tr>
             <td style="padding:14px 26px 20px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;line-height:1.5;">
-              <b>Methodology &amp; Sources:</b> US series from FRED (BLS/BEA/Dallas/Cleveland/Atlanta Fed). US CPI &amp; PCE surprises compare official releases against final pre-release Federal Reserve Bank of Cleveland Inflation Nowcasts; US sub-components compare latest MoM against trailing 6M average; G6 economies compare latest Headline &amp; Core YoY against prior 3-period averages. International data from Eurostat (<code>prc_hicp_minr</code>), UK ONS (<code>mm23</code>), Japan SBJ/e-Stat (2025-base), Bank of Canada Valet, and RBA Table G1 + ABS/OECD Monthly.<br>
+              <b>Methodology &amp; Sources:</b> US series from FRED (BLS/BEA/Dallas/Cleveland/Atlanta Fed). US CPI &amp; PCE surprises compare official releases against final pre-release Federal Reserve Bank of Cleveland Inflation Nowcasts; US sub-components compare latest MoM against trailing 6M average; G6 economies compare latest Headline &amp; Core YoY against prior 3-period averages. International data from Eurostat (<code>prc_hicp_minr</code>), UK ONS (<code>mm23</code>), Japan SBJ/e-Stat (2025-base), Bank of Canada Valet, and RBA Table G1 + ABS/OECD Monthly. Calendar consensus from FairEconomy/ForexFactory + BEA/BLS schedules.<br>
               Interactive self-contained HTML dashboard is also attached or live at <a href="{html_lib.escape(m["dashboard_url"])}" style="color:#0284c7;">{html_lib.escape(m["dashboard_url"])}</a>.
             </td>
           </tr>
@@ -2184,6 +2861,70 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .toast.error { border-color: var(--rose); }
   .toast.show { display: block; }
+
+  .table-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .table-toolbar-title {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .table-toolbar-sub {
+    font-size: 0.74rem;
+    color: var(--text-dim);
+    margin-top: 2px;
+  }
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .filter-chip {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 0.73rem;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.14s;
+  }
+  .filter-chip:hover { color: var(--text); border-color: var(--accent); }
+  .filter-chip.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .eco-tag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 30px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 0.7rem;
+    font-weight: 700;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .row-dimmed { opacity: 0.62; }
+  .cal-empty {
+    text-align: center !important;
+    padding: 22px 12px !important;
+    color: var(--text-dim);
+    font-size: 0.8rem;
+  }
 </style>
 </head>
 <body>
@@ -2221,6 +2962,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button class="nav-tab" data-view="surprises">US Surprises &amp; Momentum</button>
     <button class="nav-tab" data-view="us">US Inflation Breakdown</button>
     <button class="nav-tab" data-view="global">Global G6 Monitor</button>
+    <button class="nav-tab" data-view="calendar">Calendar &amp; Expectations</button>
   </nav>
 
   <section class="kpi-grid" id="kpiGrid"></section>
@@ -2468,6 +3210,84 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <section class="mini-grid" id="g6MiniGrid"></section>
   </div>
 
+  <!-- SECTION 4: UPCOMING RELEASES & MARKET EXPECTATIONS -->
+  <div class="section-block" data-section="calendar">
+    <div class="section-header">
+      <div class="section-title"><span class="section-dot" style="background:var(--violet)"></span>Upcoming Inflation Releases &amp; Market Expectations</div>
+      <div class="section-sub">Live G6 economic calendar consensus (HKT), 60-day major release schedule paired with Cleveland Fed Nowcasts, and TIPS / Fed model expectations curve</div>
+    </div>
+
+    <section class="kpi-grid" id="calKpiGrid"></section>
+
+    <div class="table-card">
+      <div class="table-toolbar">
+        <div>
+          <div class="table-toolbar-title">This Week's G6 Inflation Calendar &amp; Market Consensus</div>
+          <div class="table-toolbar-sub">Live weekly consensus feed (FairEconomy / ForexFactory) · All timestamps in Hong Kong Time (UTC+8)</div>
+        </div>
+        <div class="filter-bar">
+          <div class="filter-bar" id="calEcoFilter">
+            <button class="filter-chip active" data-eco="ALL">All G6</button>
+            <button class="filter-chip" data-eco="US">US</button>
+            <button class="filter-chip" data-eco="EA">EA</button>
+            <button class="filter-chip" data-eco="UK">UK</button>
+            <button class="filter-chip" data-eco="JP">JP</button>
+            <button class="filter-chip" data-eco="CA">CA</button>
+            <button class="filter-chip" data-eco="AU">AU</button>
+          </div>
+          <button class="filter-chip" id="calUpcomingToggle" title="Hide already-released prints from earlier this week">Upcoming Only</button>
+        </div>
+      </div>
+      <table class="scorecard" id="ffCalendarTable"></table>
+    </div>
+
+    <div class="table-card">
+      <div class="table-toolbar">
+        <div>
+          <div class="table-toolbar-title">Upcoming Major G6 Inflation Release Schedule (Next 60 Days)</div>
+          <div class="table-toolbar-sub">Confirmed BEA API &amp; BLS release dates paired with Cleveland Fed Live Nowcasts + G6 central bank / statistical agency release cadence</div>
+        </div>
+      </div>
+      <table class="scorecard" id="majorScheduleTable"></table>
+    </div>
+
+    <section class="charts-grid">
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">US Inflation Expectations Term Structure (1Y &rarr; 10Y)</div>
+            <div class="chart-meta">Cleveland Fed Expected Inflation Model vs. TIPS Market Breakevens &amp; UMich 1Y</div>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Cleve Fed Model (1Y–10Y)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>TIPS Breakeven (5Y, 10Y)</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--blue)"></span>5Y5Y Forward BEI</span>
+          <span class="legend-item"><span class="swatch box" style="background:var(--rose)"></span>UMich 1Y Consumer</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>2.0% Fed Target</span>
+        </div>
+        <div class="chart-wrap" id="chart-exp-curve"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">Market Breakevens &amp; Fed Model Expectations History</div>
+            <div class="chart-meta">5Y/10Y TIPS Breakevens, 5Y5Y Forward &amp; Cleveland Fed 1Y/10Y Model (%)</div>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>5Y Breakeven</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>10Y Breakeven</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>5Y5Y Fwd</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>Cleve Model 1Y</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Cleve Model 10Y</span>
+        </div>
+        <div class="chart-wrap" id="chart-exp-history"></div>
+      </article>
+    </section>
+  </div>
+
   <footer>
     <div class="verify-bar" id="verifyBar"></div>
     <div class="series-tags" id="seriesTags"></div>
@@ -2489,7 +3309,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span>Local Live Pipeline Detected</span>
           <span class="pill pill-ok">Ready</span>
         </div>
-        <div class="refresh-desc">Connected to local <code>update_dashboard.py --serve</code>. Click below to fetch all 7 official sources immediately and hot-reload charts in place.</div>
+        <div class="refresh-desc">Connected to local <code>update_dashboard.py --serve</code>. Click below to fetch all live official inflation &amp; calendar sources immediately and hot-reload charts in place.</div>
         <div class="field-row">
           <button class="action-btn" id="localRefreshBtn">&#8635; Run Local Live Refresh Now</button>
         </div>
@@ -2501,7 +3321,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="pill pill-neutral" id="ghRunBadge">Checking...</span>
         </div>
         <div class="refresh-desc">
-          Runs all 7 live official feeds (FRED, Cleveland Fed, Eurostat, UK ONS, Japan e-Stat, Bank of Canada, RBA/OECD), updates GitHub Pages, and hot-reloads the fresh dataset right into this view (~25–40s).
+          Runs all live official feeds (FRED, Cleveland Fed, Eurostat, UK ONS, Japan e-Stat, Bank of Canada, RBA/OECD, plus live G6 calendar &amp; BEA release schedules), updates GitHub Pages, and hot-reloads the fresh dataset right into this view (~25–40s).
         </div>
         <div class="field-row">
           <input type="text" class="text-input" id="refreshReason" placeholder="Optional note (e.g. US Nov CPI release)">
@@ -2557,6 +3377,8 @@ const state = {
   momMetric: "core_cpi",
   gsMode: "yoy",
   shltMode: "yoy",
+  calEco: "ALL",
+  calUpcomingOnly: false,
 };
 
 const SPIKE_START = "2021-04-01";
@@ -3431,6 +4253,333 @@ function renderAllCharts() {
   // 12. Global G6 Surprise Bars & Mini Country Grid
   drawG6SurpriseBars("chart-g6-surprises");
   renderG6MiniCards();
+
+  // 13. Calendar & Expectations Charts
+  drawExpectationsCurve("chart-exp-curve");
+  drawChart("chart-exp-history", {
+    rows: DATA.series.us_expectations.filter(r => r.t5yie !== null || r.expinf_1y !== null),
+    leftKeys: ["t5yie", "t10yie", "t5yifr", "expinf_1y", "expinf_10y"],
+    leftOpts: { minFloor: 1.0, maxCeil: 4.5 },
+    refLines: [{ value: 2.0, color: cEmerald, width: 1.2, dash: "5,4" }],
+    lines: [
+      { key: "t5yie", color: cBlue, width: 2.0, connectNulls: true },
+      { key: "t10yie", color: cCyan, width: 2.0, connectNulls: true },
+      { key: "t5yifr", color: cEmerald, width: 1.7, dash: "4,3", connectNulls: true },
+      { key: "expinf_1y", color: cRose, width: 2.0, connectNulls: true },
+      { key: "expinf_10y", color: cViolet, width: 1.9, connectNulls: true },
+    ],
+    tooltip: r => [
+      { label: "5Y TIPS Breakeven", color: cBlue, text: `${fmtNum(r.t5yie, 2)}%` },
+      { label: "10Y TIPS Breakeven", color: cCyan, text: `${fmtNum(r.t10yie, 2)}%` },
+      { label: "5Y5Y Forward BEI", color: cEmerald, text: `${fmtNum(r.t5yifr, 2)}%` },
+      { label: "Cleve Fed 1Y Model", color: cRose, text: `${fmtNum(r.expinf_1y, 2)}%` },
+      { label: "Cleve Fed 10Y Model", color: cViolet, text: `${fmtNum(r.expinf_10y, 2)}%` },
+    ],
+  });
+}
+
+function escHtml(str) {
+  return String(str == null ? "" : str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function drawExpectationsCurve(containerId) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const exp = (DATA.summary && DATA.summary.expectations) || {};
+  const curve = exp.curve || [];
+  if (!curve.length) {
+    el.innerHTML = `<div style="padding:24px;color:var(--text-dim)">No expectations term-structure data</div>`;
+    return;
+  }
+
+  const width = Math.max(300, el.clientWidth || 560);
+  const height = el.clientHeight || 275;
+  const pad = { top: 20, right: 26, bottom: 32, left: 48 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  const allVals = [2.0];
+  curve.forEach(pt => {
+    if (pt.model !== null && pt.model !== undefined) allVals.push(pt.model);
+    if (pt.market !== null && pt.market !== undefined) allVals.push(pt.market);
+    if (pt.consumer !== null && pt.consumer !== undefined) allVals.push(pt.consumer);
+  });
+  if (exp.t5yifr !== null && exp.t5yifr !== undefined) allVals.push(exp.t5yifr);
+
+  const loRaw = Math.min(...allVals) - 0.35;
+  const hiRaw = Math.max(...allVals) + 0.35;
+  const ticks = niceTicks(Math.max(0.5, loRaw), hiRaw, 5);
+  const yMin = ticks[0], yMax = ticks[ticks.length - 1];
+  const yScale = v => pad.top + (1 - (v - yMin) / Math.max(1e-9, yMax - yMin)) * plotH;
+  const xPos = idx => pad.left + ((idx + 0.5) / curve.length) * plotW;
+
+  const gridColor = cssVar("--grid");
+  const axisColor = cssVar("--axis");
+  const textDim = cssVar("--text-dim");
+  const textColor = cssVar("--text");
+  const cViolet = cssVar("--violet");
+  const cCyan = cssVar("--cyan");
+  const cBlue = cssVar("--blue");
+  const cRose = cssVar("--rose");
+  const cEmerald = cssVar("--emerald");
+
+  const parts = [`<svg viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">`];
+
+  for (const tv of ticks) {
+    const y = yScale(tv);
+    parts.push(`<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${pad.left + plotW}" y2="${y.toFixed(1)}" stroke="${gridColor}" stroke-width="1"/>`);
+    parts.push(`<text x="${pad.left - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${textDim}">${fmtNum(tv, 1)}%</text>`);
+  }
+
+  // 2.0% Fed Target dashed line
+  const yTarget = yScale(2.0);
+  parts.push(`<line x1="${pad.left}" y1="${yTarget.toFixed(1)}" x2="${pad.left + plotW}" y2="${yTarget.toFixed(1)}" stroke="${cEmerald}" stroke-width="1.3" stroke-dasharray="5,4"/>`);
+  parts.push(`<text x="${pad.left + plotW - 4}" y="${(yTarget - 5).toFixed(1)}" text-anchor="end" font-size="10" font-weight="600" fill="${cEmerald}">2.0% Target</text>`);
+
+  // 5Y5Y Forward BEI dashed line
+  if (exp.t5yifr !== null && exp.t5yifr !== undefined) {
+    const y55 = yScale(exp.t5yifr);
+    parts.push(`<line x1="${pad.left}" y1="${y55.toFixed(1)}" x2="${pad.left + plotW}" y2="${y55.toFixed(1)}" stroke="${cBlue}" stroke-width="1.4" stroke-dasharray="4,3" opacity="0.9"/>`);
+    parts.push(`<text x="${pad.left + 6}" y="${(y55 - 5).toFixed(1)}" text-anchor="start" font-size="10" font-weight="600" fill="${cBlue}">5Y5Y Fwd: ${fmtNum(exp.t5yifr, 2)}%</text>`);
+  }
+
+  // Vertical horizon guides & X labels
+  curve.forEach((pt, idx) => {
+    const x = xPos(idx);
+    parts.push(`<line x1="${x.toFixed(1)}" y1="${pad.top}" x2="${x.toFixed(1)}" y2="${pad.top + plotH}" stroke="${gridColor}" stroke-width="1" stroke-dasharray="2,3"/>`);
+    parts.push(`<text x="${x.toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${textColor}">${pt.horizon}</text>`);
+  });
+
+  // Cleveland Fed Model curve (1Y -> 2Y -> 5Y -> 10Y)
+  const modelPts = curve.map((pt, idx) => pt.model != null ? [xPos(idx), yScale(pt.model), pt] : null).filter(Boolean);
+  if (modelPts.length >= 2) {
+    const dPath = modelPts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("");
+    parts.push(`<path d="${dPath}" fill="none" stroke="${cViolet}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`);
+  }
+  modelPts.forEach(([x, y, pt]) => {
+    parts.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="${cViolet}" stroke="${cssVar("--bg-card")}" stroke-width="1.8"/>`);
+    parts.push(`<text x="${x.toFixed(1)}" y="${(y - 10).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="${cViolet}">${fmtNum(pt.model, 2)}%</text>`);
+  });
+
+  // TIPS Market Breakeven curve (5Y -> 10Y)
+  const mktPts = curve.map((pt, idx) => pt.market != null ? [xPos(idx), yScale(pt.market), pt] : null).filter(Boolean);
+  if (mktPts.length >= 2) {
+    const dPath = mktPts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("");
+    parts.push(`<path d="${dPath}" fill="none" stroke="${cCyan}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`);
+  }
+  mktPts.forEach(([x, y, pt]) => {
+    parts.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="${cCyan}" stroke="${cssVar("--bg-card")}" stroke-width="1.8"/>`);
+    parts.push(`<text x="${x.toFixed(1)}" y="${(y + 17).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="${cCyan}">${fmtNum(pt.market, 2)}%</text>`);
+  });
+
+  // UMich 1Y Consumer point
+  curve.forEach((pt, idx) => {
+    if (pt.consumer != null) {
+      const x = xPos(idx), y = yScale(pt.consumer);
+      parts.push(`<rect x="${(x - 4.5).toFixed(1)}" y="${(y - 4.5).toFixed(1)}" width="9" height="9" rx="2" fill="${cRose}" stroke="${cssVar("--bg-card")}" stroke-width="1.5"/>`);
+      parts.push(`<text x="${(x + 10).toFixed(1)}" y="${(y + 4).toFixed(1)}" text-anchor="start" font-size="10" font-weight="700" fill="${cRose}">UMich ${fmtNum(pt.consumer, 1)}%</text>`);
+    }
+  });
+
+  // Interactive hover zones per horizon column
+  const slotW = plotW / curve.length;
+  curve.forEach((pt, idx) => {
+    const rx = pad.left + idx * slotW;
+    parts.push(`<rect class="curve-zone" data-idx="${idx}" x="${rx.toFixed(1)}" y="${pad.top}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent" style="cursor:pointer"/>`);
+  });
+
+  parts.push(`</svg>`);
+  el.innerHTML = parts.join("");
+
+  el.querySelectorAll(".curve-zone").forEach(zone => {
+    zone.addEventListener("mousemove", evt => {
+      const pt = curve[Number(zone.dataset.idx)];
+      const rows = [];
+      if (pt.model != null) rows.push({ label: `Cleve Fed Model (${pt.horizon})`, color: cViolet, text: `${fmtNum(pt.model, 2)}%` });
+      if (pt.market != null) rows.push({ label: `TIPS Breakeven (${pt.horizon})`, color: cCyan, text: `${fmtNum(pt.market, 2)}%` });
+      if (pt.consumer != null) rows.push({ label: `UMich 1Y Consumer`, color: cRose, text: `${fmtNum(pt.consumer, 1)}%` });
+      if (exp.t5yifr != null) rows.push({ label: "5Y5Y Forward BEI", color: cBlue, text: `${fmtNum(exp.t5yifr, 2)}%` });
+      rows.push({ label: "Fed Target", color: cEmerald, text: "2.00%" });
+      showTooltip(evt, `US Inflation Expectations — ${pt.horizon} Horizon`, rows);
+    });
+    zone.addEventListener("mouseleave", hideTooltip);
+  });
+}
+
+function renderCalendarSection() {
+  const cal = DATA.calendar || { this_week: [], upcoming_major: [] };
+  const exp = (DATA.summary && DATA.summary.expectations) || {};
+  const thisWeek = cal.this_week || [];
+  const major = cal.upcoming_major || [];
+
+  // 1. Calendar & Expectations KPI strip
+  const nextUs = major.find(r => r.economy_code === "US") || null;
+  const nextFf = thisWeek.find(r => r.status === "upcoming") || null;
+  const nextAny = nextFf || major[0] || null;
+  const bei55 = exp.t5yifr;
+  const beiAnchorPill = bei55 == null
+    ? `<span class="pill pill-neutral">N/A</span>`
+    : bei55 <= 2.25
+      ? `<span class="pill pill-ok">Anchored near 2%</span>`
+      : bei55 <= 2.55
+        ? `<span class="pill pill-warn">Mildly Elevated</span>`
+        : `<span class="pill pill-alert">Above Target</span>`;
+
+  const calCards = [
+    {
+      label: "Next Major US Release",
+      date: nextUs ? `In ${nextUs.days_away}d · ${nextUs.ref_period}` : "Scheduled",
+      value: nextUs ? nextUs.release.replace(" Price Index (Fed Target)", "").replace("US ", "") : "—",
+      sub: nextUs
+        ? `<span>${escHtml(nextUs.date_hkt)}</span>`
+        : `<span>Awaiting schedule</span>`,
+      pill: nextUs
+        ? `<span class="pill pill-cool">${escHtml(nextUs.expectation_source)}</span>`
+        : "",
+    },
+    {
+      label: "Next G6 Consensus Print",
+      date: nextFf ? nextFf.date_hkt : (nextAny ? nextAny.date_hkt : "—"),
+      value: nextFf
+        ? `${nextFf.economy_code}: ${nextFf.forecast}`
+        : (nextAny ? `${nextAny.economy_code} (In ${nextAny.days_away}d)` : "—"),
+      sub: nextFf
+        ? `<span><b>${escHtml(nextFf.title)}</b> · Prior: ${escHtml(nextFf.previous)}</span>`
+        : (nextAny ? `<span>${escHtml(nextAny.release)}</span>` : `<span>No prints left this week</span>`),
+      pill: nextFf ? pillHtml(nextFf.implied_bias) : `<span class="pill pill-neutral">Next Cycle</span>`,
+    },
+    {
+      label: "US TIPS Market Breakevens",
+      date: exp.t5yifr_date || "Daily",
+      value: `${fmtNum(exp.t5yifr, 2)}% <span style="font-size:0.85rem;font-weight:500;color:var(--text-muted)">5Y5Y</span>`,
+      sub: `<span>5Y BEI: <b>${fmtNum(exp.t5yie, 2)}%</b></span><span>10Y BEI: <b>${fmtNum(exp.t10yie, 2)}%</b></span>`,
+      pill: beiAnchorPill,
+    },
+    {
+      label: "Fed Model & Consumer Expect.",
+      date: exp.expinf_date ? fmtDateShort(exp.expinf_date) : "Monthly",
+      value: `${fmtNum(exp.expinf_1y, 2)}% <span style="font-size:0.85rem;font-weight:500;color:var(--text-muted)">1Y Model</span>`,
+      sub: `<span>2Y: <b>${fmtNum(exp.expinf_2y, 2)}%</b> · 5Y: <b>${fmtNum(exp.expinf_5y, 2)}%</b> · 10Y: <b>${fmtNum(exp.expinf_10y, 2)}%</b></span>`,
+      pill: `<span class="pill pill-warn">UMich 1Y: ${fmtNum(exp.mich, 1)}%</span>`,
+    },
+  ];
+
+  const kpiEl = document.getElementById("calKpiGrid");
+  if (kpiEl) {
+    kpiEl.innerHTML = calCards.map(c => `
+      <div class="kpi-card">
+        <div class="kpi-top">
+          <span class="kpi-label">${c.label}</span>
+          <span class="kpi-date">${c.date}</span>
+        </div>
+        <div class="kpi-value">${c.value}</div>
+        <div class="kpi-sub">${c.sub} ${c.pill}</div>
+      </div>
+    `).join("");
+  }
+
+  // 2. This Week's Live G6 Inflation Calendar Table
+  const filteredFf = thisWeek.filter(ev => {
+    if (state.calEco !== "ALL" && ev.economy_code !== state.calEco) return false;
+    if (state.calUpcomingOnly && ev.status !== "upcoming") return false;
+    return true;
+  });
+
+  const ffBody = filteredFf.length
+    ? filteredFf.map(ev => {
+        const impPill = ev.impact === "High"
+          ? `<span class="pill pill-alert">High</span>`
+          : ev.impact === "Medium"
+            ? `<span class="pill pill-warn">Medium</span>`
+            : `<span class="pill pill-neutral">Low</span>`;
+        let stPill = `<span class="pill pill-neutral">Released</span>`;
+        if (ev.status === "upcoming") {
+          const hrs = ev.hours_away;
+          const lbl = hrs != null && hrs > 0 && hrs <= 48 ? `In ${Math.max(1, Math.round(hrs))}h` : "Upcoming";
+          stPill = `<span class="pill pill-cool">${lbl}</span>`;
+        }
+        return `
+          <tr class="${ev.status === "released" ? "row-dimmed" : ""}">
+            <td style="white-space:nowrap;font-weight:500;">${escHtml(ev.date_hkt)}</td>
+            <td class="center"><span class="eco-tag">${escHtml(ev.economy_code)}</span></td>
+            <td style="text-align:left;"><span class="sc-name">${escHtml(ev.title)}</span><span class="sc-cat">${escHtml(ev.economy_name)} (${escHtml(ev.currency)})</span></td>
+            <td class="center">${impPill}</td>
+            <td style="font-weight:700;color:var(--accent);">${escHtml(ev.forecast)}</td>
+            <td>${escHtml(ev.previous)}</td>
+            <td class="center">${pillHtml(ev.implied_bias)}</td>
+            <td class="center">${stPill}</td>
+          </tr>
+        `;
+      }).join("")
+    : `<tr><td colspan="8" class="cal-empty">No inflation events match the selected filter for this week. Try selecting "All G6" or disabling "Upcoming Only".</td></tr>`;
+
+  const ffTable = document.getElementById("ffCalendarTable");
+  if (ffTable) {
+    ffTable.innerHTML = `
+      <thead>
+        <tr>
+          <th>Release Time (HKT)</th>
+          <th class="center">Econ</th>
+          <th style="text-align:left;">Inflation Indicator</th>
+          <th class="center">Impact</th>
+          <th>Market Consensus</th>
+          <th>Prior</th>
+          <th class="center">Consensus vs. Prior</th>
+          <th class="center">Status</th>
+        </tr>
+      </thead>
+      <tbody>${ffBody}</tbody>
+    `;
+  }
+
+  // 3. 60-Day Upcoming Major G6 Schedule Table
+  const filteredMajor = major.filter(ev => state.calEco === "ALL" || ev.economy_code === state.calEco);
+  const majorBody = filteredMajor.length
+    ? filteredMajor.map(ev => {
+        const srcPill = ev.expectation_source === "Live Market Consensus"
+          ? "pill-ok"
+          : ev.expectation_source === "Cleveland Fed Nowcast"
+            ? "pill-cool"
+            : "pill-neutral";
+        const cdText = ev.days_away <= 0 ? "Today" : (ev.days_away === 1 ? "Tomorrow" : `In ${ev.days_away}d`);
+        return `
+          <tr>
+            <td style="white-space:nowrap;"><span class="pill ${ev.days_away <= 7 ? "pill-warn" : "pill-cool"}">${cdText}</span></td>
+            <td style="text-align:left;white-space:nowrap;">${escHtml(ev.date_hkt)}<span class="sc-cat">${escHtml(ev.schedule_source)}</span></td>
+            <td class="center"><span class="eco-tag">${escHtml(ev.economy_code)}</span></td>
+            <td style="text-align:left;"><span class="sc-name">${escHtml(ev.release)}</span><span class="sc-cat">${escHtml(ev.economy_name)}</span></td>
+            <td class="center">${escHtml(ev.ref_period)}</td>
+            <td style="text-align:left;">
+              <div style="font-weight:600;color:var(--text);">${escHtml(ev.expectation)}</div>
+              <span class="pill ${srcPill}" style="margin-top:3px;">${escHtml(ev.expectation_source)}</span>
+            </td>
+            <td style="white-space:nowrap;"><b>${escHtml(ev.latest_actual)}</b></td>
+          </tr>
+        `;
+      }).join("")
+    : `<tr><td colspan="7" class="cal-empty">No upcoming major releases scheduled for ${escHtml(state.calEco)} in the next 60 days.</td></tr>`;
+
+  const majorTable = document.getElementById("majorScheduleTable");
+  if (majorTable) {
+    majorTable.innerHTML = `
+      <thead>
+        <tr>
+          <th>Countdown</th>
+          <th style="text-align:left;">Scheduled Release (HKT)</th>
+          <th class="center">Econ</th>
+          <th style="text-align:left;">Major Release</th>
+          <th class="center">Ref Period</th>
+          <th style="text-align:left;">Market Consensus / Model Expectation</th>
+          <th>Latest Actual</th>
+        </tr>
+      </thead>
+      <tbody>${majorBody}</tbody>
+    `;
+  }
 }
 
 function renderFooter() {
@@ -3538,6 +4687,20 @@ document.getElementById("navTabs").addEventListener("click", evt => {
   setTimeout(renderAllCharts, 20);
 });
 
+document.getElementById("calEcoFilter").addEventListener("click", evt => {
+  const btn = evt.target.closest("button[data-eco]");
+  if (!btn) return;
+  state.calEco = btn.dataset.eco;
+  document.querySelectorAll("#calEcoFilter button").forEach(b => b.classList.toggle("active", b === btn));
+  renderCalendarSection();
+});
+
+document.getElementById("calUpcomingToggle").addEventListener("click", evt => {
+  state.calUpcomingOnly = !state.calUpcomingOnly;
+  evt.currentTarget.classList.toggle("active", state.calUpcomingOnly);
+  renderCalendarSection();
+});
+
 function wireToggle(id, stateKey, attr) {
   document.getElementById(id).addEventListener("click", evt => {
     const btn = evt.target.closest(`button[data-${attr}]`);
@@ -3562,6 +4725,7 @@ window.addEventListener("resize", () => {
 function renderEverything() {
   renderHeaderAndKpis();
   renderScorecards();
+  renderCalendarSection();
   renderAllCharts();
   renderFooter();
   const stampEl = document.getElementById("currentDataStamp");
@@ -3887,7 +5051,7 @@ def render_html(dataset: Dict[str, Any]) -> str:
 
 
 def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, Any]:
-    """Fetch all 7 official inflation feeds, build dataset, and write JSON/HTML/email outputs."""
+    """Fetch all 8 official inflation & calendar feeds, build dataset, and write JSON/HTML/email outputs."""
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3895,7 +5059,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     fred_transports: Dict[str, str] = {}
     source_status: Dict[str, Dict[str, Any]] = {}
 
-    print(f"[1/7] Fetching {len(FRED_SERIES)} US FRED series from {start_date}...", flush=True)
+    print(f"[1/8] Fetching {len(FRED_SERIES)} US FRED series from {start_date}...", flush=True)
     for sid in FRED_SERIES:
         url = FRED_CSV_URL.format(series_id=sid, start_date=start_date)
         csv_text, transport = fetch_text(url, timeout=timeout, label=f"FRED:{sid}")
@@ -3908,7 +5072,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
         time.sleep(0.25)
     source_status["FRED (US)"] = {"latest": fred_raw["CPIAUCSL"][-1][0], "series_count": len(FRED_SERIES)}
 
-    print("\n[2/7] Fetching Cleveland Fed Inflation Nowcasting (YoY & MoM)...", flush=True)
+    print("\n[2/8] Fetching Cleveland Fed Inflation Nowcasting (YoY & MoM)...", flush=True)
     nc_yoy_text, t_ny = fetch_text(CLEVELAND_NOWCAST_YEAR_URL, timeout=max(timeout, 45), label="ClevelandFed:YoY")
     nc_mom_text, t_nm = fetch_text(CLEVELAND_NOWCAST_MONTH_URL, timeout=max(timeout, 45), label="ClevelandFed:MoM")
     nowcast_yoy, nc_as_of = parse_cleveland_nowcast(nc_yoy_text)
@@ -3916,7 +5080,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     print(f"  [OK] Cleveland Fed Nowcasts: {len(nowcast_yoy)} months (as of {nc_as_of}) via {t_ny}/{t_nm}", flush=True)
     source_status["Cleveland Fed Nowcast"] = {"latest": nc_as_of[:10] if nc_as_of else "Live", "months": len(nowcast_yoy)}
 
-    print("\n[3/7] Fetching Eurozone HICP from Eurostat (prc_hicp_minr)...", flush=True)
+    print("\n[3/8] Fetching Eurozone HICP from Eurostat (prc_hicp_minr)...", flush=True)
     ea_url = EUROSTAT_HICP_URL.format(start_ym=start_date[:7])
     ea_text, t_ea = fetch_text(ea_url, timeout=timeout, label="Eurostat:HICP")
     eurostat_data = parse_eurostat_hicp(ea_text)
@@ -3924,7 +5088,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     print(f"  [OK] Eurozone HICP: {len(ea_hl_dates)} months ({ea_hl_dates[0]} .. {ea_hl_dates[-1]}) via {t_ea}", flush=True)
     source_status["Eurostat (EA)"] = {"latest": ea_hl_dates[-1] if ea_hl_dates else None}
 
-    print("\n[4/7] Fetching UK CPI & Core CPI from ONS (mm23)...", flush=True)
+    print("\n[4/8] Fetching UK CPI & Core CPI from ONS (mm23)...", flush=True)
     ons_data: Dict[str, Dict[str, float]] = {}
     for code in ("d7g7", "dko8", "d7oe"):
         txt, t_ons = fetch_text(ONS_CSV_URL.format(code=code), timeout=timeout, label=f"ONS:{code}")
@@ -3934,7 +5098,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     uk_latest = max(ons_data["d7g7"].keys()) if ons_data["d7g7"] else None
     source_status["UK ONS"] = {"latest": uk_latest}
 
-    print("\n[5/7] Fetching Japan 2025-Base CPI from SBJ / e-Stat...", flush=True)
+    print("\n[5/8] Fetching Japan 2025-Base CPI from SBJ / e-Stat...", flush=True)
     jp_yoy_bytes, t_jpy = fetch_bytes(ESTAT_JP_YOY_URL, timeout=timeout, label="e-Stat:JP_YoY")
     jp_mom_bytes, t_jpm = fetch_bytes(ESTAT_JP_SAMOM_URL, timeout=timeout, label="e-Stat:JP_SAMoM")
     jp_yoy_data = parse_estat_jp_csv(
@@ -3951,14 +5115,14 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     print(f"  [OK] Japan CPI: {len(jp_ds)} months ({jp_ds[0]} .. {jp_ds[-1]}) via {t_jpy}/{t_jpm}", flush=True)
     source_status["Japan SBJ/e-Stat"] = {"latest": jp_ds[-1] if jp_ds else None}
 
-    print("\n[6/7] Fetching Canada CPI & Core measures from Bank of Canada Valet...", flush=True)
+    print("\n[6/8] Fetching Canada CPI & Core measures from Bank of Canada Valet...", flush=True)
     boc_text, t_boc = fetch_text(BOC_VALET_URL.format(start_date=start_date), timeout=timeout, label="BoC:Valet")
     boc_data = parse_boc_valet(boc_text)
     ca_ds = sorted(boc_data["STATIC_TOTALCPICHANGE"].keys())
     print(f"  [OK] Canada CPI: {len(ca_ds)} months ({ca_ds[0]} .. {ca_ds[-1]}) via {t_boc}", flush=True)
     source_status["Bank of Canada"] = {"latest": ca_ds[-1] if ca_ds else None}
 
-    print("\n[7/7] Fetching Australia CPI from RBA Table G1 + OECD Monthly...", flush=True)
+    print("\n[7/8] Fetching Australia CPI from RBA Table G1 + OECD Monthly...", flush=True)
     rba_text, t_rba = fetch_text(RBA_G1_URL, timeout=timeout, label="RBA:G1")
     rba_data = parse_rba_g1(rba_text, start_date=start_date)
     au_q_ds = sorted(rba_data["GCPIAGYP"].keys())
@@ -3976,6 +5140,28 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     au_m_latest = max(oecd_aus_monthly["headline"].keys()) if oecd_aus_monthly["headline"] else None
     source_status["RBA / ABS (AU)"] = {"latest": au_m_latest or (au_q_ds[-1] if au_q_ds else None)}
 
+    print("\n[8/8] Fetching Live Economic Calendar & Official Release Schedules...", flush=True)
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    ff_events: List[Dict[str, Any]] = []
+    try:
+        ff_text, t_ff = fetch_text(FF_CALENDAR_URL, timeout=20, label="FairEconomy:Calendar")
+        ff_events = parse_ff_inflation_calendar(ff_text, now_utc=now_utc)
+        up_cnt = sum(1 for e in ff_events if e["status"] == "upcoming")
+        print(f"  [OK] FairEconomy G6 Inflation Calendar: {len(ff_events)} events ({up_cnt} upcoming) via {t_ff}", flush=True)
+        source_status["G6 Calendar (Consensus)"] = {"latest": f"{len(ff_events)} prints ({up_cnt} upcoming)"}
+    except Exception as exc:
+        print(f"  [WARN] Optional FairEconomy calendar fetch failed ({exc}); continuing with official schedules.", flush=True)
+        source_status["G6 Calendar (Consensus)"] = {"latest": "Unavailable (fallback)"}
+
+    bea_pce_dates: List[str] = []
+    try:
+        bea_text, t_bea = fetch_text(BEA_RELEASE_DATES_URL, timeout=20, label="BEA:ReleaseDates")
+        bea_pce_dates = parse_bea_pce_dates(bea_text)
+        print(f"  [OK] BEA Official PCE Release Dates: {len(bea_pce_dates)} scheduled dates via {t_bea}", flush=True)
+        source_status["BEA PCE Schedule"] = {"latest": f"{len(bea_pce_dates)} dates"}
+    except Exception as exc:
+        print(f"  [WARN] Optional BEA release schedule fetch failed ({exc}); continuing without BEA dates.", flush=True)
+
     dataset = build_dataset(
         fred_raw=fred_raw,
         fred_transports=fred_transports,
@@ -3990,6 +5176,8 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
         rba_data=rba_data,
         oecd_aus_monthly=oecd_aus_monthly,
         source_status=source_status,
+        ff_events=ff_events,
+        bea_pce_dates=bea_pce_dates,
     )
 
     json_path = data_dir / "inflation_data.json"
