@@ -1,8 +1,8 @@
 {
   "meta": {
     "title": "US & Global Inflation Monitor",
-    "generated_at_utc": "2026-12-16T00:06:11Z",
-    "generated_at_hkt": "2026-12-16 08:06 HKT",
+    "generated_at_utc": "2026-12-21T23:03:59Z",
+    "generated_at_hkt": "2026-12-22 07:03 HKT",
     "start_date": "2004-01-01",
     "dashboard_url": "https://msmwong.github.io/us-global-inflation-dashboard/",
     "repo_owner": "msmwong",
@@ -14,17 +14,17 @@
         "series_count": 30
       },
       "Cleveland Fed Nowcast": {
-        "latest": "2026-12-15",
+        "latest": "2026-12-21",
         "months": 162
       },
       "Eurostat (EA)": {
         "latest": "2026-11-01"
       },
       "UK ONS": {
-        "latest": "2026-10-01"
+        "latest": "2026-11-01"
       },
       "Japan SBJ/e-Stat": {
-        "latest": "2026-10-01"
+        "latest": "2026-11-01"
       },
       "Bank of Canada": {
         "latest": "2026-11-01"
@@ -33,7 +33,7 @@
         "latest": "2026-10-01"
       },
       "G6 Calendar (Consensus)": {
-        "latest": "20 prints (14 upcoming)"
+        "latest": "5 prints (5 upcoming)"
       },
       "BEA PCE Schedule": {
         "latest": "35 dates"
@@ -233,27 +233,27 @@
         "name": "5-Year Breakeven Inflation Rate",
         "units": "Percent",
         "freq": "Daily",
-        "count": 5742,
+        "count": 5746,
         "first_date": "2004-01-02",
-        "last_date": "2026-12-15",
+        "last_date": "2026-12-21",
         "transport": "curl/http2"
       },
       "T10YIE": {
         "name": "10-Year Breakeven Inflation Rate",
         "units": "Percent",
         "freq": "Daily",
-        "count": 5742,
+        "count": 5746,
         "first_date": "2004-01-02",
-        "last_date": "2026-12-15",
+        "last_date": "2026-12-21",
         "transport": "curl/http2"
       },
       "T5YIFR": {
         "name": "5Y5Y Forward Inflation Expectation Rate",
         "units": "Percent",
         "freq": "Daily",
-        "count": 5742,
+        "count": 5746,
         "first_date": "2004-01-02",
-        "last_date": "2026-12-15",
+        "last_date": "2026-12-21",
         "transport": "curl/http2"
       },
       "EXPINF1YR": {
@@ -296,9 +296,9 @@
         "name": "UMich 1-Year Inflation Expectations",
         "units": "Percent",
         "freq": "Monthly",
-        "count": 274,
+        "count": 275,
         "first_date": "2004-01-01",
-        "last_date": "2026-10-01",
+        "last_date": "2026-11-01",
         "transport": "curl/http2"
       },
       "USREC": {
@@ -668,26 +668,26 @@
       "is_rate_only": true
     },
     "expectations": {
-      "t5yie_date": "2026-12-15",
-      "t5yie": 2.03,
-      "t10yie_date": "2026-12-15",
-      "t10yie": 2.07,
-      "t5yifr_date": "2026-12-15",
-      "t5yifr": 2.11,
+      "t5yie_date": "2026-12-21",
+      "t5yie": 2.13,
+      "t10yie_date": "2026-12-21",
+      "t10yie": 2.15,
+      "t5yifr_date": "2026-12-21",
+      "t5yifr": 2.17,
       "expinf_date": "2026-12-01",
       "expinf_1y": 3.31,
       "expinf_2y": 3.02,
       "expinf_5y": 2.79,
       "expinf_10y": 2.7,
-      "mich_date": "2026-10-01",
-      "mich": 4.7,
+      "mich_date": "2026-11-01",
+      "mich": 3.7,
       "curve": [
         {
           "horizon": "1Y",
           "years": 1,
           "model": 3.31,
           "market": null,
-          "consumer": 4.7
+          "consumer": 3.7
         },
         {
           "horizon": "2Y",
@@ -700,14 +700,14 @@
           "horizon": "5Y",
           "years": 5,
           "model": 2.79,
-          "market": 2.03,
+          "market": 2.13,
           "consumer": null
         },
         {
           "horizon": "10Y",
           "years": 10,
           "model": 2.7,
-          "market": 2.07,
+          "market": 2.15,
           "consumer": null
         }
       ]
@@ -725,7 +725,7 @@
         "core_pce_mom_nc": 0.28
       }
     ],
-    "nowcast_as_of": "2026-12-15 00:00",
+    "nowcast_as_of": "2026-12-21 00:00",
     "us_pulse": {
       "upside": 9,
       "downside": 2,
@@ -21736,13 +21736,13 @@
         "expinf_2y": 2.87,
         "expinf_5y": 2.72,
         "expinf_10y": 2.66,
-        "mich": null
+        "mich": 3.7
       },
       {
         "date": "2026-12-01",
         "t5yie": 2.12,
         "t10yie": 2.12,
-        "t5yifr": 2.11,
+        "t5yifr": 2.12,
         "expinf_1y": 3.31,
         "expinf_2y": 3.02,
         "expinf_5y": 2.79,
@@ -27926,8 +27926,8 @@
         "date": "2026-11-01",
         "US": 3.73,
         "EA": 3.7,
-        "UK": null,
-        "JP": null,
+        "UK": 3.6,
+        "JP": 2.5,
         "CA": 2.4,
         "AU": null
       }
@@ -30403,8 +30403,8 @@
         "date": "2026-11-01",
         "US": 2.93,
         "EA": 2.4,
-        "UK": null,
-        "JP": null,
+        "UK": 2.8,
+        "JP": 2.6,
         "CA": 1.7,
         "AU": null
       }
@@ -36394,23 +36394,23 @@
       "freq": "Monthly",
       "core_label": "Core CPI",
       "latest": {
-        "date": "2026-10-01",
+        "date": "2026-11-01",
         "headline_yoy": 3.6,
-        "prev_headline_yoy": 3.5,
+        "prev_headline_yoy": 3.6,
         "core_yoy": 2.8,
-        "core_date": "2026-10-01",
-        "headline_mom": 0.5,
-        "headline_ma3": 3.4,
-        "core_ma3": 2.73,
-        "headline_surp": 0.43,
-        "core_surp": 0.13,
-        "composite_surp": 0.28,
-        "headline_z": 0.4,
+        "core_date": "2026-11-01",
+        "headline_mom": -0.3,
+        "headline_ma3": 3.57,
+        "core_ma3": 2.8,
+        "headline_surp": 0.2,
+        "core_surp": 0.07,
+        "composite_surp": 0.14,
+        "headline_z": 0.0,
         "vs_target": 1.6,
         "signal": {
-          "code": "upside",
-          "label": "Upside",
-          "pill": "pill-alert"
+          "code": "mild_upside",
+          "label": "Mild Upside",
+          "pill": "pill-warn"
         },
         "extra_monthly": null
       },
@@ -39428,6 +39428,17 @@
           "headline_surp": 0.43,
           "core_surp": 0.13,
           "headline_z": 0.4
+        },
+        {
+          "date": "2026-11-01",
+          "headline_yoy": 3.6,
+          "core_yoy": 2.8,
+          "headline_mom": -0.3,
+          "headline_ma3": 3.57,
+          "core_ma3": 2.8,
+          "headline_surp": 0.2,
+          "core_surp": 0.07,
+          "headline_z": 0.0
         }
       ]
     },
@@ -39440,19 +39451,19 @@
       "freq": "Monthly",
       "core_label": "Core (ex-Fresh Food)",
       "latest": {
-        "date": "2026-10-01",
-        "headline_yoy": 2.3,
-        "prev_headline_yoy": 2.1,
-        "core_yoy": 2.2,
-        "core_date": "2026-10-01",
-        "headline_mom": 0.5,
-        "headline_ma3": 2.1,
-        "core_ma3": 2.0,
-        "headline_surp": 0.33,
-        "core_surp": 0.33,
-        "composite_surp": 0.33,
-        "headline_z": 0.81,
-        "vs_target": 0.3,
+        "date": "2026-11-01",
+        "headline_yoy": 2.5,
+        "prev_headline_yoy": 2.3,
+        "core_yoy": 2.6,
+        "core_date": "2026-11-01",
+        "headline_mom": 0.4,
+        "headline_ma3": 2.3,
+        "core_ma3": 2.3,
+        "headline_surp": 0.4,
+        "core_surp": 0.6,
+        "composite_surp": 0.5,
+        "headline_z": 0.77,
+        "vs_target": 0.5,
         "signal": {
           "code": "upside",
           "label": "Upside",
@@ -39460,7 +39471,7 @@
         },
         "extra_monthly": {
           "label": "Core-Core (ex-Fresh Food & Energy)",
-          "date": "2026-10-01",
+          "date": "2026-11-01",
           "value": 2.2
         }
       },
@@ -42478,6 +42489,17 @@
           "headline_surp": 0.33,
           "core_surp": 0.33,
           "headline_z": 0.81
+        },
+        {
+          "date": "2026-11-01",
+          "headline_yoy": 2.5,
+          "core_yoy": 2.6,
+          "headline_mom": 0.4,
+          "headline_ma3": 2.3,
+          "core_ma3": 2.3,
+          "headline_surp": 0.4,
+          "core_surp": 0.6,
+          "headline_z": 0.77
         }
       ]
     },
@@ -46587,104 +46609,38 @@
     }
   },
   "calendar": {
-    "generated_at_utc": "2026-12-16T00:06:11Z",
+    "generated_at_utc": "2026-12-21T23:03:59Z",
     "this_week": [
       {
-        "date_utc": "2026-12-14T13:30:00Z",
-        "date_hkt": "Mon Dec 14, 21:30 HKT",
-        "date_iso": "2026-12-14",
-        "economy_code": "CA",
-        "economy_name": "Canada",
-        "currency": "CAD",
-        "title": "CPI m/m",
-        "impact": "High",
-        "forecast": "-0.4%",
-        "previous": "0.2%",
-        "forecast_num": -0.4,
-        "previous_num": 0.2,
-        "implied_delta": -0.6,
-        "implied_bias": {
-          "code": "cooler",
-          "label": "Cooler (-0.60)",
-          "pill": "pill-ok"
-        },
-        "status": "released",
-        "hours_away": -34.6
-      },
-      {
-        "date_utc": "2026-12-14T13:30:00Z",
-        "date_hkt": "Mon Dec 14, 21:30 HKT",
-        "date_iso": "2026-12-14",
-        "economy_code": "CA",
-        "economy_name": "Canada",
-        "currency": "CAD",
-        "title": "Core CPI m/m",
+        "date_utc": "2026-12-22T05:00:00Z",
+        "date_hkt": "Tue Dec 22, 13:00 HKT",
+        "date_iso": "2026-12-22",
+        "economy_code": "JP",
+        "economy_name": "Japan",
+        "currency": "JPY",
+        "title": "BOJ Core CPI y/y",
         "impact": "Low",
         "forecast": "\u2014",
-        "previous": "0.4%",
+        "previous": "2.3%",
         "forecast_num": null,
-        "previous_num": 0.4,
+        "previous_num": 2.3,
         "implied_delta": null,
         "implied_bias": {
           "code": "na",
           "label": "No Consensus",
           "pill": "pill-neutral"
         },
-        "status": "released",
-        "hours_away": -34.6
+        "status": "upcoming",
+        "hours_away": 5.9
       },
       {
-        "date_utc": "2026-12-14T13:30:00Z",
-        "date_hkt": "Mon Dec 14, 21:30 HKT",
-        "date_iso": "2026-12-14",
-        "economy_code": "CA",
-        "economy_name": "Canada",
-        "currency": "CAD",
-        "title": "Median CPI y/y",
-        "impact": "High",
-        "forecast": "2.1%",
-        "previous": "2.0%",
-        "forecast_num": 2.1,
-        "previous_num": 2.0,
-        "implied_delta": 0.1,
-        "implied_bias": {
-          "code": "hotter",
-          "label": "Hotter (+0.10)",
-          "pill": "pill-alert"
-        },
-        "status": "released",
-        "hours_away": -34.6
-      },
-      {
-        "date_utc": "2026-12-14T13:30:00Z",
-        "date_hkt": "Mon Dec 14, 21:30 HKT",
-        "date_iso": "2026-12-14",
-        "economy_code": "CA",
-        "economy_name": "Canada",
-        "currency": "CAD",
-        "title": "Trimmed CPI y/y",
-        "impact": "High",
-        "forecast": "1.9%",
-        "previous": "1.8%",
-        "forecast_num": 1.9,
-        "previous_num": 1.8,
-        "implied_delta": 0.1,
-        "implied_bias": {
-          "code": "hotter",
-          "label": "Hotter (+0.10)",
-          "pill": "pill-alert"
-        },
-        "status": "released",
-        "hours_away": -34.6
-      },
-      {
-        "date_utc": "2026-12-15T13:30:00Z",
-        "date_hkt": "Tue Dec 15, 21:30 HKT",
-        "date_iso": "2026-12-15",
+        "date_utc": "2026-12-23T13:30:00Z",
+        "date_hkt": "Wed Dec 23, 21:30 HKT",
+        "date_iso": "2026-12-23",
         "economy_code": "US",
         "economy_name": "United States",
         "currency": "USD",
-        "title": "Core PPI m/m",
+        "title": "Core PCE Price Index m/m",
         "impact": "High",
         "forecast": "0.2%",
         "previous": "0.3%",
@@ -46696,132 +46652,66 @@
           "label": "Cooler (-0.10)",
           "pill": "pill-ok"
         },
-        "status": "released",
-        "hours_away": -10.6
+        "status": "upcoming",
+        "hours_away": 38.4
       },
       {
-        "date_utc": "2026-12-15T13:30:00Z",
-        "date_hkt": "Tue Dec 15, 21:30 HKT",
-        "date_iso": "2026-12-15",
+        "date_utc": "2026-12-23T13:30:00Z",
+        "date_hkt": "Wed Dec 23, 21:30 HKT",
+        "date_iso": "2026-12-23",
         "economy_code": "US",
         "economy_name": "United States",
         "currency": "USD",
-        "title": "PPI m/m",
-        "impact": "High",
-        "forecast": "-0.1%",
-        "previous": "0.3%",
-        "forecast_num": -0.1,
-        "previous_num": 0.3,
-        "implied_delta": -0.4,
+        "title": "Final GDP Price Index q/q",
+        "impact": "Medium",
+        "forecast": "1.9%",
+        "previous": "1.9%",
+        "forecast_num": 1.9,
+        "previous_num": 1.9,
+        "implied_delta": 0.0,
         "implied_bias": {
-          "code": "cooler",
-          "label": "Cooler (-0.40)",
-          "pill": "pill-ok"
-        },
-        "status": "released",
-        "hours_away": -10.6
-      },
-      {
-        "date_utc": "2026-12-16T07:00:00Z",
-        "date_hkt": "Wed Dec 16, 15:00 HKT",
-        "date_iso": "2026-12-16",
-        "economy_code": "UK",
-        "economy_name": "United Kingdom",
-        "currency": "GBP",
-        "title": "CPI y/y",
-        "impact": "High",
-        "forecast": "3.7%",
-        "previous": "3.6%",
-        "forecast_num": 3.7,
-        "previous_num": 3.6,
-        "implied_delta": 0.1,
-        "implied_bias": {
-          "code": "hotter",
-          "label": "Hotter (+0.10)",
-          "pill": "pill-alert"
+          "code": "flat",
+          "label": "In-Line vs Prior",
+          "pill": "pill-neutral"
         },
         "status": "upcoming",
-        "hours_away": 6.9
+        "hours_away": 38.4
       },
       {
-        "date_utc": "2026-12-16T07:00:00Z",
-        "date_hkt": "Wed Dec 16, 15:00 HKT",
-        "date_iso": "2026-12-16",
-        "economy_code": "UK",
-        "economy_name": "United Kingdom",
-        "currency": "GBP",
-        "title": "Core CPI y/y",
+        "date_utc": "2026-12-23T23:50:00Z",
+        "date_hkt": "Thu Dec 24, 07:50 HKT",
+        "date_iso": "2026-12-23",
+        "economy_code": "JP",
+        "economy_name": "Japan",
+        "currency": "JPY",
+        "title": "SPPI y/y",
         "impact": "Low",
-        "forecast": "2.9%",
-        "previous": "2.8%",
-        "forecast_num": 2.9,
-        "previous_num": 2.8,
-        "implied_delta": 0.1,
-        "implied_bias": {
-          "code": "hotter",
-          "label": "Hotter (+0.10)",
-          "pill": "pill-alert"
-        },
-        "status": "upcoming",
-        "hours_away": 6.9
-      },
-      {
-        "date_utc": "2026-12-16T07:00:00Z",
-        "date_hkt": "Wed Dec 16, 15:00 HKT",
-        "date_iso": "2026-12-16",
-        "economy_code": "UK",
-        "economy_name": "United Kingdom",
-        "currency": "GBP",
-        "title": "PPI Input m/m",
-        "impact": "Low",
-        "forecast": "-0.5%",
-        "previous": "2.2%",
-        "forecast_num": -0.5,
-        "previous_num": 2.2,
-        "implied_delta": -2.7,
-        "implied_bias": {
-          "code": "cooler",
-          "label": "Cooler (-2.70)",
-          "pill": "pill-ok"
-        },
-        "status": "upcoming",
-        "hours_away": 6.9
-      },
-      {
-        "date_utc": "2026-12-16T07:00:00Z",
-        "date_hkt": "Wed Dec 16, 15:00 HKT",
-        "date_iso": "2026-12-16",
-        "economy_code": "UK",
-        "economy_name": "United Kingdom",
-        "currency": "GBP",
-        "title": "PPI Output m/m",
-        "impact": "Low",
-        "forecast": "-0.1%",
-        "previous": "0.4%",
-        "forecast_num": -0.1,
-        "previous_num": 0.4,
-        "implied_delta": -0.5,
-        "implied_bias": {
-          "code": "cooler",
-          "label": "Cooler (-0.50)",
-          "pill": "pill-ok"
-        },
-        "status": "upcoming",
-        "hours_away": 6.9
-      },
-      {
-        "date_utc": "2026-12-16T07:00:00Z",
-        "date_hkt": "Wed Dec 16, 15:00 HKT",
-        "date_iso": "2026-12-16",
-        "economy_code": "UK",
-        "economy_name": "United Kingdom",
-        "currency": "GBP",
-        "title": "RPI y/y",
-        "impact": "Low",
-        "forecast": "4.5%",
+        "forecast": "4.0%",
         "previous": "4.2%",
-        "forecast_num": 4.5,
+        "forecast_num": 4.0,
         "previous_num": 4.2,
+        "implied_delta": -0.2,
+        "implied_bias": {
+          "code": "cooler",
+          "label": "Cooler (-0.20)",
+          "pill": "pill-ok"
+        },
+        "status": "upcoming",
+        "hours_away": 48.8
+      },
+      {
+        "date_utc": "2026-12-24T23:30:00Z",
+        "date_hkt": "Fri Dec 25, 07:30 HKT",
+        "date_iso": "2026-12-24",
+        "economy_code": "JP",
+        "economy_name": "Japan",
+        "currency": "JPY",
+        "title": "Tokyo Core CPI y/y",
+        "impact": "Medium",
+        "forecast": "3.2%",
+        "previous": "2.9%",
+        "forecast_num": 3.2,
+        "previous_num": 2.9,
         "implied_delta": 0.3,
         "implied_bias": {
           "code": "hotter",
@@ -46829,296 +46719,56 @@
           "pill": "pill-alert"
         },
         "status": "upcoming",
-        "hours_away": 6.9
-      },
-      {
-        "date_utc": "2026-12-17T00:00:00Z",
-        "date_hkt": "Thu Dec 17, 08:00 HKT",
-        "date_iso": "2026-12-17",
-        "economy_code": "AU",
-        "economy_name": "Australia",
-        "currency": "AUD",
-        "title": "MI Inflation Expectations",
-        "impact": "Low",
-        "forecast": "\u2014",
-        "previous": "5.3%",
-        "forecast_num": null,
-        "previous_num": 5.3,
-        "implied_delta": null,
-        "implied_bias": {
-          "code": "na",
-          "label": "No Consensus",
-          "pill": "pill-neutral"
-        },
-        "status": "upcoming",
-        "hours_away": 23.9
-      },
-      {
-        "date_utc": "2026-12-17T10:00:00Z",
-        "date_hkt": "Thu Dec 17, 18:00 HKT",
-        "date_iso": "2026-12-17",
-        "economy_code": "EA",
-        "economy_name": "Eurozone",
-        "currency": "EUR",
-        "title": "Final CPI y/y",
-        "impact": "Low",
-        "forecast": "3.7%",
-        "previous": "3.7%",
-        "forecast_num": 3.7,
-        "previous_num": 3.7,
-        "implied_delta": 0.0,
-        "implied_bias": {
-          "code": "flat",
-          "label": "In-Line vs Prior",
-          "pill": "pill-neutral"
-        },
-        "status": "upcoming",
-        "hours_away": 33.9
-      },
-      {
-        "date_utc": "2026-12-17T10:00:00Z",
-        "date_hkt": "Thu Dec 17, 18:00 HKT",
-        "date_iso": "2026-12-17",
-        "economy_code": "EA",
-        "economy_name": "Eurozone",
-        "currency": "EUR",
-        "title": "Final Core CPI y/y",
-        "impact": "Low",
-        "forecast": "2.4%",
-        "previous": "2.4%",
-        "forecast_num": 2.4,
-        "previous_num": 2.4,
-        "implied_delta": 0.0,
-        "implied_bias": {
-          "code": "flat",
-          "label": "In-Line vs Prior",
-          "pill": "pill-neutral"
-        },
-        "status": "upcoming",
-        "hours_away": 33.9
-      },
-      {
-        "date_utc": "2026-12-17T12:00:00Z",
-        "date_hkt": "Thu Dec 17, 20:00 HKT",
-        "date_iso": "2026-12-17",
-        "economy_code": "UK",
-        "economy_name": "United Kingdom",
-        "currency": "GBP",
-        "title": "BOE Inflation Letter",
-        "impact": "Low",
-        "forecast": "\u2014",
-        "previous": "\u2014",
-        "forecast_num": null,
-        "previous_num": null,
-        "implied_delta": null,
-        "implied_bias": {
-          "code": "na",
-          "label": "No Consensus",
-          "pill": "pill-neutral"
-        },
-        "status": "upcoming",
-        "hours_away": 35.9
-      },
-      {
-        "date_utc": "2026-12-17T13:30:00Z",
-        "date_hkt": "Thu Dec 17, 21:30 HKT",
-        "date_iso": "2026-12-17",
-        "economy_code": "CA",
-        "economy_name": "Canada",
-        "currency": "CAD",
-        "title": "IPPI m/m",
-        "impact": "Low",
-        "forecast": "-0.1%",
-        "previous": "0.3%",
-        "forecast_num": -0.1,
-        "previous_num": 0.3,
-        "implied_delta": -0.4,
-        "implied_bias": {
-          "code": "cooler",
-          "label": "Cooler (-0.40)",
-          "pill": "pill-ok"
-        },
-        "status": "upcoming",
-        "hours_away": 37.4
-      },
-      {
-        "date_utc": "2026-12-17T13:30:00Z",
-        "date_hkt": "Thu Dec 17, 21:30 HKT",
-        "date_iso": "2026-12-17",
-        "economy_code": "US",
-        "economy_name": "United States",
-        "currency": "USD",
-        "title": "Import Prices m/m",
-        "impact": "Low",
-        "forecast": "-0.4%",
-        "previous": "1.1%",
-        "forecast_num": -0.4,
-        "previous_num": 1.1,
-        "implied_delta": -1.5,
-        "implied_bias": {
-          "code": "cooler",
-          "label": "Cooler (-1.50)",
-          "pill": "pill-ok"
-        },
-        "status": "upcoming",
-        "hours_away": 37.4
-      },
-      {
-        "date_utc": "2026-12-17T23:30:00Z",
-        "date_hkt": "Fri Dec 18, 07:30 HKT",
-        "date_iso": "2026-12-17",
-        "economy_code": "JP",
-        "economy_name": "Japan",
-        "currency": "JPY",
-        "title": "National Core CPI y/y",
-        "impact": "Low",
-        "forecast": "2.6%",
-        "previous": "2.2%",
-        "forecast_num": 2.6,
-        "previous_num": 2.2,
-        "implied_delta": 0.4,
-        "implied_bias": {
-          "code": "hotter",
-          "label": "Hotter (+0.40)",
-          "pill": "pill-alert"
-        },
-        "status": "upcoming",
-        "hours_away": 47.4
-      },
-      {
-        "date_utc": "2026-12-18T07:00:00Z",
-        "date_hkt": "Fri Dec 18, 15:00 HKT",
-        "date_iso": "2026-12-18",
-        "economy_code": "EA",
-        "economy_name": "Eurozone",
-        "currency": "EUR",
-        "title": "German PPI m/m",
-        "impact": "Low",
-        "forecast": "-0.1%",
-        "previous": "1.4%",
-        "forecast_num": -0.1,
-        "previous_num": 1.4,
-        "implied_delta": -1.5,
-        "implied_bias": {
-          "code": "cooler",
-          "label": "Cooler (-1.50)",
-          "pill": "pill-ok"
-        },
-        "status": "upcoming",
-        "hours_away": 54.9
-      },
-      {
-        "date_utc": "2026-12-18T15:00:00Z",
-        "date_hkt": "Fri Dec 18, 23:00 HKT",
-        "date_iso": "2026-12-18",
-        "economy_code": "US",
-        "economy_name": "United States",
-        "currency": "USD",
-        "title": "Revised UoM Inflation Expectations",
-        "impact": "Medium",
-        "forecast": "\u2014",
-        "previous": "3.5%",
-        "forecast_num": null,
-        "previous_num": 3.5,
-        "implied_delta": null,
-        "implied_bias": {
-          "code": "na",
-          "label": "No Consensus",
-          "pill": "pill-neutral"
-        },
-        "status": "upcoming",
-        "hours_away": 62.9
+        "hours_away": 72.4
       }
     ],
     "upcoming_major": [
       {
-        "date_utc": "2026-12-16T07:00:00Z",
-        "date_hkt": "Wed Dec 16, 2026 15:00 HKT",
+        "date_utc": "2026-12-22T05:00:00Z",
+        "date_hkt": "Tue Dec 22, 2026 13:00 HKT",
         "days_away": 1,
-        "economy_code": "UK",
-        "economy_name": "United Kingdom",
-        "release": "United Kingdom CPI & Core CPI",
-        "ref_period": "Nov 2026",
-        "expectation": "CPI YoY: 3.7% (prior 3.6%) \u00b7 Core CPI YoY: 2.9% (prior 2.8%)",
-        "expectation_source": "Live Market Consensus",
-        "schedule_source": "Live Calendar (Confirmed)",
-        "latest_actual": "HL 3.60% / Core 2.80%",
-        "impact": "High"
-      },
-      {
-        "date_utc": "2026-12-17T10:00:00Z",
-        "date_hkt": "Thu Dec 17, 2026 18:00 HKT",
-        "days_away": 2,
-        "economy_code": "EA",
-        "economy_name": "Eurozone",
-        "release": "Eurozone CPI & Core CPI",
-        "ref_period": "Nov 2026",
-        "expectation": "Final CPI YoY: 3.7% (prior 3.7%) \u00b7 Final Core CPI YoY: 2.4% (prior 2.4%)",
-        "expectation_source": "Live Market Consensus",
-        "schedule_source": "Live Calendar (Confirmed)",
-        "latest_actual": "HL 3.70% / Core 2.40%",
-        "impact": "High"
-      },
-      {
-        "date_utc": "2026-12-17T13:30:00Z",
-        "date_hkt": "Thu Dec 17, 2026 21:30 HKT",
-        "days_away": 2,
-        "economy_code": "CA",
-        "economy_name": "Canada",
-        "release": "IPPI m/m",
-        "ref_period": "Nov 2026",
-        "expectation": "IPPI MoM: -0.1% (prior 0.3%)",
-        "expectation_source": "Live Market Consensus",
-        "schedule_source": "Live Calendar (Confirmed)",
-        "latest_actual": "HL 2.40% / Core 1.70%",
-        "impact": "High"
-      },
-      {
-        "date_utc": "2026-12-17T23:30:00Z",
-        "date_hkt": "Fri Dec 18, 2026 07:30 HKT",
-        "days_away": 2,
         "economy_code": "JP",
         "economy_name": "Japan",
-        "release": "National Core CPI y/y",
+        "release": "BOJ Core CPI y/y",
         "ref_period": "Nov 2026",
-        "expectation": "National Core CPI YoY: 2.6% (prior 2.2%)",
+        "expectation": "Consensus pending",
         "expectation_source": "Live Market Consensus",
         "schedule_source": "Live Calendar (Confirmed)",
-        "latest_actual": "HL 2.30% / Core 2.20%",
-        "impact": "High"
-      },
-      {
-        "date_utc": "2026-12-18T07:00:00Z",
-        "date_hkt": "Fri Dec 18, 2026 15:00 HKT",
-        "days_away": 3,
-        "economy_code": "EA",
-        "economy_name": "Eurozone",
-        "release": "German PPI m/m",
-        "ref_period": "Nov 2026",
-        "expectation": "German PPI MoM: -0.1% (prior 1.4%)",
-        "expectation_source": "Live Market Consensus",
-        "schedule_source": "Live Calendar (Confirmed)",
-        "latest_actual": "HL 3.70% / Core 2.40%",
+        "latest_actual": "HL 2.50% / Core 2.60%",
         "impact": "High"
       },
       {
         "date_utc": "2026-12-23T13:30:00Z",
         "date_hkt": "Wed Dec 23, 2026 21:30 HKT",
-        "days_away": 8,
+        "days_away": 2,
         "economy_code": "US",
         "economy_name": "United States",
-        "release": "US PCE & Core PCE Price Index (Fed Target)",
+        "release": "Core PCE Price Index m/m",
         "ref_period": "Nov 2026",
-        "expectation": "PCE 3.70% YoY (+0.06% MoM) \u00b7 Core PCE 3.36% YoY (+0.25% MoM)",
-        "expectation_source": "Cleveland Fed Nowcast",
-        "schedule_source": "BEA Official API",
-        "latest_actual": "PCE 3.84% / Core 3.26%",
+        "expectation": "Core PCE Price Index MoM: 0.2% (prior 0.3%)",
+        "expectation_source": "Live Market Consensus",
+        "schedule_source": "Live Calendar (Confirmed)",
+        "latest_actual": "HL 3.73% / Core 2.93%",
+        "impact": "High"
+      },
+      {
+        "date_utc": "2026-12-23T23:50:00Z",
+        "date_hkt": "Thu Dec 24, 2026 07:50 HKT",
+        "days_away": 3,
+        "economy_code": "JP",
+        "economy_name": "Japan",
+        "release": "SPPI y/y",
+        "ref_period": "Nov 2026",
+        "expectation": "SPPI YoY: 4.0% (prior 4.2%)",
+        "expectation_source": "Live Market Consensus",
+        "schedule_source": "Live Calendar (Confirmed)",
+        "latest_actual": "HL 2.50% / Core 2.60%",
         "impact": "High"
       },
       {
         "date_utc": "2026-12-30T00:30:00Z",
         "date_hkt": "Wed Dec 30, 2026 08:30 HKT",
-        "days_away": 15,
+        "days_away": 9,
         "economy_code": "AU",
         "economy_name": "Australia",
         "release": "Australia Monthly CPI Indicator",
@@ -47132,7 +46782,7 @@
       {
         "date_utc": "2027-01-06T10:00:00Z",
         "date_hkt": "Wed Jan 06, 2027 18:00 HKT",
-        "days_away": 22,
+        "days_away": 16,
         "economy_code": "EA",
         "economy_name": "Eurozone",
         "release": "Eurozone Flash HICP & Core HICP",
@@ -47146,7 +46796,7 @@
       {
         "date_utc": "2027-01-13T13:30:00Z",
         "date_hkt": "Wed Jan 13, 2027 21:30 HKT",
-        "days_away": 29,
+        "days_away": 23,
         "economy_code": "US",
         "economy_name": "United States",
         "release": "US CPI & Core CPI",
@@ -47160,7 +46810,7 @@
       {
         "date_utc": "2027-01-14T13:30:00Z",
         "date_hkt": "Thu Jan 14, 2027 21:30 HKT",
-        "days_away": 30,
+        "days_away": 24,
         "economy_code": "US",
         "economy_name": "United States",
         "release": "US PPI & Core PPI Final Demand",
@@ -47174,7 +46824,7 @@
       {
         "date_utc": "2027-01-19T13:30:00Z",
         "date_hkt": "Tue Jan 19, 2027 21:30 HKT",
-        "days_away": 35,
+        "days_away": 29,
         "economy_code": "CA",
         "economy_name": "Canada",
         "release": "Canada CPI, CPI-Trim & CPI-Median",
@@ -47188,7 +46838,7 @@
       {
         "date_utc": "2027-01-20T07:00:00Z",
         "date_hkt": "Wed Jan 20, 2027 15:00 HKT",
-        "days_away": 36,
+        "days_away": 30,
         "economy_code": "UK",
         "economy_name": "United Kingdom",
         "release": "UK CPI & Core CPI",
@@ -47202,7 +46852,7 @@
       {
         "date_utc": "2027-01-21T23:30:00Z",
         "date_hkt": "Fri Jan 22, 2027 07:30 HKT",
-        "days_away": 37,
+        "days_away": 32,
         "economy_code": "JP",
         "economy_name": "Japan",
         "release": "Japan National CPI & Core CPI (ex-Fresh Food)",
@@ -47210,13 +46860,13 @@
         "expectation": "Consensus published week of release",
         "expectation_source": "Japan SBJ Cadence",
         "schedule_source": "Est. SBJ Cadence",
-        "latest_actual": "HL 2.30% / Core 2.20%",
+        "latest_actual": "HL 2.50% / Core 2.60%",
         "impact": "High"
       },
       {
         "date_utc": "2027-01-27T00:30:00Z",
         "date_hkt": "Wed Jan 27, 2027 08:30 HKT",
-        "days_away": 43,
+        "days_away": 37,
         "economy_code": "AU",
         "economy_name": "Australia",
         "release": "Australia Quarterly & Monthly CPI (RBA Trimmed Mean)",
@@ -47230,7 +46880,7 @@
       {
         "date_utc": "2027-01-28T13:30:00Z",
         "date_hkt": "Thu Jan 28, 2027 21:30 HKT",
-        "days_away": 44,
+        "days_away": 38,
         "economy_code": "US",
         "economy_name": "United States",
         "release": "US PCE & Core PCE Price Index (Fed Target)",
@@ -47244,7 +46894,7 @@
       {
         "date_utc": "2027-02-03T10:00:00Z",
         "date_hkt": "Wed Feb 03, 2027 18:00 HKT",
-        "days_away": 50,
+        "days_away": 44,
         "economy_code": "EA",
         "economy_name": "Eurozone",
         "release": "Eurozone Flash HICP & Core HICP",
@@ -47258,7 +46908,7 @@
       {
         "date_utc": "2027-02-11T13:30:00Z",
         "date_hkt": "Thu Feb 11, 2027 21:30 HKT",
-        "days_away": 58,
+        "days_away": 52,
         "economy_code": "US",
         "economy_name": "United States",
         "release": "US CPI & Core CPI",
@@ -47272,7 +46922,7 @@
       {
         "date_utc": "2027-02-12T13:30:00Z",
         "date_hkt": "Fri Feb 12, 2027 21:30 HKT",
-        "days_away": 59,
+        "days_away": 53,
         "economy_code": "US",
         "economy_name": "United States",
         "release": "US PPI & Core PPI Final Demand",
@@ -47286,7 +46936,7 @@
       {
         "date_utc": "2027-02-16T13:30:00Z",
         "date_hkt": "Tue Feb 16, 2027 21:30 HKT",
-        "days_away": 63,
+        "days_away": 57,
         "economy_code": "CA",
         "economy_name": "Canada",
         "release": "Canada CPI, CPI-Trim & CPI-Median",
@@ -47300,7 +46950,7 @@
       {
         "date_utc": "2027-02-17T07:00:00Z",
         "date_hkt": "Wed Feb 17, 2027 15:00 HKT",
-        "days_away": 64,
+        "days_away": 58,
         "economy_code": "UK",
         "economy_name": "United Kingdom",
         "release": "UK CPI & Core CPI",
@@ -47314,7 +46964,7 @@
       {
         "date_utc": "2027-02-18T23:30:00Z",
         "date_hkt": "Fri Feb 19, 2027 07:30 HKT",
-        "days_away": 65,
+        "days_away": 60,
         "economy_code": "JP",
         "economy_name": "Japan",
         "release": "Japan National CPI & Core CPI (ex-Fresh Food)",
@@ -47322,7 +46972,21 @@
         "expectation": "Consensus published week of release",
         "expectation_source": "Japan SBJ Cadence",
         "schedule_source": "Est. SBJ Cadence",
-        "latest_actual": "HL 2.30% / Core 2.20%",
+        "latest_actual": "HL 2.50% / Core 2.60%",
+        "impact": "High"
+      },
+      {
+        "date_utc": "2027-02-24T00:30:00Z",
+        "date_hkt": "Wed Feb 24, 2027 08:30 HKT",
+        "days_away": 65,
+        "economy_code": "AU",
+        "economy_name": "Australia",
+        "release": "Australia Monthly CPI Indicator",
+        "ref_period": "Jan 2027",
+        "expectation": "Consensus published week of release",
+        "expectation_source": "ABS / RBA Cadence",
+        "schedule_source": "Est. ABS Cadence",
+        "latest_actual": "HL 3.90% / Core 3.70%",
         "impact": "High"
       }
     ]
