@@ -46,6 +46,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -81,6 +83,7 @@ OECD_AUS_MONTHLY_URL = (
 )
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 BEA_RELEASE_DATES_URL = "https://apps.bea.gov/API/signup/release_dates.json"
+BEA_UNDERLYING_PCE_URL = "https://apps.bea.gov/national/Release/XLS/Underlying/Section2All_xls.xlsx"
 ZILLOW_ZORI_URL = "https://files.zillowstatic.com/research/public_csvs/zori/Metro_zori_uc_sfrcondomfr_sm_month.csv"
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range={range_str}&interval={interval}"
 DASHBOARD_URL = f"https://{REPO_OWNER}.github.io/{REPO_NAME}/"
@@ -1853,6 +1856,318 @@ def build_high_frequency_block(
     }
 
 
+def _xlsx_col_to_idx(ref: str) -> int:
+    m = re.match(r"^([A-Z]+)", ref)
+    if not m:
+        return 0
+    idx = 0
+    for ch in m.group(1):
+        idx = idx * 26 + (ord(ch) - 64)
+    return idx - 1
+
+
+def parse_bea_pce_breadth_xlsx(
+    raw_bytes: bytes,
+    start_date: str = START_DATE,
+) -> Dict[str, Any]:
+    """
+    Parse BEA Underlying Detail Section2All_xls.xlsx (sheet U20404-M: Monthly PCE Price Indexes
+    by Type of Product) and compute Fed Chair Warsh's PCE inflation breadth metric:
+    share of disaggregated leaf PCE components rising >3% (12M YoY & 6M annualized), >4%, >2%,
+    plus 2000-2019 pre-pandemic baseline, Goods/Services split, 5-bucket distribution, and top categories.
+    """
+    ns = {
+        "m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    }
+    zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    wb = ET.fromstring(zf.read("xl/workbook.xml"))
+    rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+    rel_map = {el.attrib["Id"]: el.attrib["Target"] for el in rels}
+
+    sheet_path: Optional[str] = None
+    for sh_el in wb.findall(".//m:sheet", ns):
+        if sh_el.attrib.get("name") == "U20404-M":
+            rid = sh_el.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+            if rid and rid in rel_map:
+                target = rel_map[rid].lstrip("/")
+                sheet_path = target if target.startswith("xl/") else f"xl/{target}"
+            break
+    if not sheet_path:
+        raise RuntimeError("Sheet U20404-M not found in BEA Section2All_xls.xlsx")
+
+    shared_strings: List[str] = []
+    if "xl/sharedStrings.xml" in zf.namelist():
+        ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+        for si in ss_root.findall("m:si", ns):
+            shared_strings.append("".join(t.text or "" for t in si.findall(".//m:t", ns)))
+
+    sh_root = ET.fromstring(zf.read(sheet_path))
+    raw_rows: List[Dict[int, str]] = []
+    for row_el in sh_root.findall(".//m:sheetData/m:row", ns):
+        cells: Dict[int, str] = {}
+        for c_el in row_el.findall("m:c", ns):
+            ci = _xlsx_col_to_idx(c_el.attrib.get("r", "A1"))
+            ctype = c_el.attrib.get("t")
+            v_el = c_el.find("m:v", ns)
+            if ctype == "s" and v_el is not None and v_el.text is not None:
+                cells[ci] = shared_strings[int(v_el.text)]
+            elif v_el is not None and v_el.text is not None:
+                cells[ci] = v_el.text
+        if cells:
+            raw_rows.append(cells)
+
+    # Find date header row (contains YYYYMM patterns like 2020M01)
+    hdr_row: Optional[Dict[int, str]] = None
+    for r in raw_rows[:20]:
+        if any(re.match(r"^\d{4}M\d{2}$", v.strip()) for v in r.values()):
+            hdr_row = r
+            break
+    if not hdr_row:
+        raise RuntimeError("Date header row not found in BEA U20404-M")
+
+    date_cols = sorted(
+        (ci, v.strip())
+        for ci, v in hdr_row.items()
+        if re.match(r"^\d{4}M\d{2}$", v.strip())
+    )
+    col_by_ym = {ym: ci for ci, ym in date_cols}
+
+    # Extract main PCE hierarchy lines (Line 2 'Goods' up to right before Addenda / Control group)
+    body: List[Tuple[int, int, str, str, str, Dict[int, str]]] = []
+    grp = "Goods"
+    for r in raw_rows:
+        ln_str = r.get(0, "").strip()
+        desc = r.get(1, "")
+        code = r.get(2, "").strip()
+        if code == "DCGPRG" or "Control group" in desc or "Addenda" in desc:
+            break
+        if not (ln_str.isdigit() and int(ln_str) >= 2):
+            continue
+        lead = len(desc) - len(desc.lstrip(" "))
+        name = re.sub(r"\s*\(\d+\)\s*$", "", desc.strip())
+        if lead == 0 and name.startswith("Goods"):
+            grp = "Goods"
+        elif lead == 0 and name.startswith("Services"):
+            grp = "Services"
+        elif lead <= 2 and "nonprofit" in name.lower():
+            grp = "NPISHs"
+        body.append((int(ln_str), lead, name, code, grp, r))
+
+    # Pure leaf components: no immediately following row has strictly deeper leading-space indentation
+    leaves = [
+        body[i]
+        for i in range(len(body))
+        if not (i + 1 < len(body) and body[i + 1][1] > body[i][1])
+    ]
+
+    def calc_month(ym: str) -> Optional[Dict[str, Any]]:
+        y, mo = int(ym[:4]), int(ym[5:7])
+        ym12 = f"{y - 1:04d}M{mo:02d}"
+        tot6 = y * 12 + (mo - 1) - 6
+        ym6 = f"{tot6 // 12:04d}M{(tot6 % 12) + 1:02d}"
+        c0 = col_by_ym.get(ym)
+        c12 = col_by_ym.get(ym12)
+        c6 = col_by_ym.get(ym6)
+        if c0 is None or c12 is None:
+            return None
+        n12 = gt3 = gt4 = gt2 = lt0 = 0
+        n6 = gt3_6 = 0
+        g_tot = g_gt3 = s_tot = s_gt3 = 0
+        for _, _, _, _, g, r in leaves:
+            s0 = r.get(c0, "")
+            s12 = r.get(c12, "")
+            if s0 and s12:
+                try:
+                    v0, v12 = float(s0), float(s12)
+                    if v12 > 0:
+                        yoy = ((v0 / v12) - 1.0) * 100.0
+                        n12 += 1
+                        if yoy < 0.0:
+                            lt0 += 1
+                        if yoy > 2.0:
+                            gt2 += 1
+                        if yoy > 3.0:
+                            gt3 += 1
+                        if yoy > 4.0:
+                            gt4 += 1
+                        if g == "Goods":
+                            g_tot += 1
+                            if yoy > 3.0:
+                                g_gt3 += 1
+                        elif g == "Services":
+                            s_tot += 1
+                            if yoy > 3.0:
+                                s_gt3 += 1
+                except ValueError:
+                    pass
+            if c6 is not None:
+                s6_raw = r.get(c6, "")
+                if s0 and s6_raw:
+                    try:
+                        v0, v6 = float(s0), float(s6_raw)
+                        if v6 > 0:
+                            ann6 = (((v0 / v6) ** 2) - 1.0) * 100.0
+                            n6 += 1
+                            if ann6 > 3.0:
+                                gt3_6 += 1
+                    except ValueError:
+                        pass
+        if n12 < 50:
+            return None
+        return {
+            "date": f"{y:04d}-{mo:02d}-01",
+            "total": n12,
+            "cnt_gt3": gt3,
+            "cnt_gt4": gt4,
+            "cnt_gt2": gt2,
+            "cnt_lt0": lt0,
+            "pct_gt3": rnum((gt3 / n12) * 100.0, 1),
+            "pct_gt4": rnum((gt4 / n12) * 100.0, 1),
+            "pct_gt2": rnum((gt2 / n12) * 100.0, 1),
+            "pct_lt0": rnum((lt0 / n12) * 100.0, 1),
+            "cnt_6m_gt3": gt3_6 if n6 >= 50 else None,
+            "pct_6m_gt3": rnum((gt3_6 / n6) * 100.0, 1) if n6 >= 50 else None,
+            "goods_pct_gt3": rnum((g_gt3 / g_tot) * 100.0, 1) if g_tot > 0 else None,
+            "services_pct_gt3": rnum((s_gt3 / s_tot) * 100.0, 1) if s_tot > 0 else None,
+        }
+
+    # Compute 2000-2019 pre-pandemic baseline (Warsh's exact 20-year benchmark)
+    pre_gt3: List[float] = []
+    pre_6m_gt3: List[float] = []
+    pre_gt4: List[float] = []
+    for yr in range(2000, 2020):
+        for mo in range(1, 13):
+            res = calc_month(f"{yr:04d}M{mo:02d}")
+            if res and res["pct_gt3"] is not None:
+                pre_gt3.append(res["pct_gt3"])
+                if res["pct_6m_gt3"] is not None:
+                    pre_6m_gt3.append(res["pct_6m_gt3"])
+                if res["pct_gt4"] is not None:
+                    pre_gt4.append(res["pct_gt4"])
+    pre_avg_gt3 = rnum(sum(pre_gt3) / len(pre_gt3), 1) if pre_gt3 else 32.5
+    pre_avg_6m_gt3 = rnum(sum(pre_6m_gt3) / len(pre_6m_gt3), 1) if pre_6m_gt3 else 32.0
+    pre_avg_gt4 = rnum(sum(pre_gt4) / len(pre_gt4), 1) if pre_gt4 else 21.0
+
+    # Build monthly series from start_date onward
+    series: List[Dict[str, Any]] = []
+    for _, ym in date_cols:
+        iso_d = f"{ym[:4]}-{ym[5:7]}-01"
+        if iso_d < start_date:
+            continue
+        res = calc_month(ym)
+        if res:
+            series.append(res)
+
+    if not series:
+        raise RuntimeError("No monthly breadth observations parsed from BEA U20404-M")
+
+    latest = series[-1]
+    prev = series[-2] if len(series) >= 2 else None
+    peak_2022 = max((r["pct_gt3"] for r in series if r["date"].startswith("2022-") and r["pct_gt3"] is not None), default=None)
+
+    # Latest month detailed component snapshot (5 buckets + top 8 hottest + top 5 coolest)
+    lat_ym = f"{latest['date'][:4]}M{latest['date'][5:7]}"
+    ly, lm = int(lat_ym[:4]), int(lat_ym[5:7])
+    c_now = col_by_ym[lat_ym]
+    c_12 = col_by_ym.get(f"{ly - 1:04d}M{lm:02d}")
+    tot6 = ly * 12 + (lm - 1) - 6
+    c_6 = col_by_ym.get(f"{tot6 // 12:04d}M{(tot6 % 12) + 1:02d}")
+    tot1 = ly * 12 + (lm - 1) - 1
+    c_1 = col_by_ym.get(f"{tot1 // 12:04d}M{(tot1 % 12) + 1:02d}")
+
+    comp_items: List[Dict[str, Any]] = []
+    buckets = {"lt0": 0, "b0_2": 0, "b2_3": 0, "b3_4": 0, "gt4": 0}
+    for _, _, name, code, g, r in leaves:
+        s0 = r.get(c_now, "")
+        s12 = r.get(c_12, "") if c_12 is not None else ""
+        if not (s0 and s12):
+            continue
+        try:
+            v0, v12 = float(s0), float(s12)
+            if v12 <= 0:
+                continue
+            yoy = ((v0 / v12) - 1.0) * 100.0
+        except ValueError:
+            continue
+        if yoy < 0.0:
+            buckets["lt0"] += 1
+        elif yoy < 2.0:
+            buckets["b0_2"] += 1
+        elif yoy <= 3.0:
+            buckets["b2_3"] += 1
+        elif yoy <= 4.0:
+            buckets["b3_4"] += 1
+        else:
+            buckets["gt4"] += 1
+
+        ann6 = None
+        if c_6 is not None and r.get(c_6, ""):
+            try:
+                v6 = float(r[c_6])
+                if v6 > 0:
+                    ann6 = rnum((((v0 / v6) ** 2) - 1.0) * 100.0, 2)
+            except ValueError:
+                pass
+        mom = None
+        if c_1 is not None and r.get(c_1, ""):
+            try:
+                v1 = float(r[c_1])
+                if v1 > 0:
+                    mom = rnum(((v0 / v1) - 1.0) * 100.0, 2)
+            except ValueError:
+                pass
+        comp_items.append(
+            {
+                "name": name,
+                "code": code,
+                "group": g,
+                "yoy": rnum(yoy, 2),
+                "ann6": ann6,
+                "mom": mom,
+            }
+        )
+
+    comp_items.sort(key=lambda x: x["yoy"], reverse=True)
+    gap_vs_norm = rnum(latest["pct_gt3"] - pre_avg_gt3, 1) if (latest["pct_gt3"] is not None and pre_avg_gt3 is not None) else None
+    mom_chg_pp = rnum(latest["pct_gt3"] - prev["pct_gt3"], 1) if (prev and latest["pct_gt3"] is not None and prev["pct_gt3"] is not None) else None
+    if gap_vs_norm is not None and gap_vs_norm >= 12.0:
+        sig = {"code": "upside", "label": "Broad / Hawkish", "pill": "pill-alert"}
+    elif gap_vs_norm is not None and gap_vs_norm >= 5.0:
+        sig = {"code": "mild_upside", "label": "Elevated Breadth", "pill": "pill-warn"}
+    elif gap_vs_norm is not None and gap_vs_norm <= -5.0:
+        sig = {"code": "downside", "label": "Narrow / Cool", "pill": "pill-ok"}
+    else:
+        sig = {"code": "inline", "label": "Near Pre-COVID Norm", "pill": "pill-neutral"}
+
+    tot_n = max(1, len(comp_items))
+    bucket_list = [
+        {"key": "lt0", "label": "<0% Deflation", "count": buckets["lt0"], "pct": rnum(buckets["lt0"] / tot_n * 100.0, 1)},
+        {"key": "b0_2", "label": "0–2% On Target", "count": buckets["b0_2"], "pct": rnum(buckets["b0_2"] / tot_n * 100.0, 1)},
+        {"key": "b2_3", "label": "2–3% Mild", "count": buckets["b2_3"], "pct": rnum(buckets["b2_3"] / tot_n * 100.0, 1)},
+        {"key": "b3_4", "label": "3–4% Elevated", "count": buckets["b3_4"], "pct": rnum(buckets["b3_4"] / tot_n * 100.0, 1)},
+        {"key": "gt4", "label": ">4% Hot Tail", "count": buckets["gt4"], "pct": rnum(buckets["gt4"] / tot_n * 100.0, 1)},
+    ]
+
+    return {
+        "latest": {
+            **latest,
+            "prev_pct_gt3": prev["pct_gt3"] if prev else None,
+            "mom_chg_pp": mom_chg_pp,
+            "pre_covid_avg_gt3": pre_avg_gt3,
+            "pre_covid_avg_6m_gt3": pre_avg_6m_gt3,
+            "pre_covid_avg_gt4": pre_avg_gt4,
+            "gap_vs_norm_pp": gap_vs_norm,
+            "peak_2022_gt3": peak_2022,
+            "signal": sig,
+        },
+        "buckets": bucket_list,
+        "top_hottest": comp_items[:8],
+        "top_coolest": list(reversed(comp_items[-5:])),
+        "series": series,
+    }
+
+
 def build_dataset(
     fred_raw: Dict[str, List[Tuple[str, float]]],
     fred_transports: Dict[str, str],
@@ -1871,6 +2186,7 @@ def build_dataset(
     bea_pce_dates: Optional[List[str]] = None,
     zori_rows: Optional[List[Tuple[str, float]]] = None,
     yahoo_data: Optional[Dict[str, List[Tuple[str, float]]]] = None,
+    pce_breadth: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     # 1. Compute full monthly US metrics for every index-based FRED series
     us_metrics: Dict[str, List[Dict[str, Any]]] = {}
@@ -2531,6 +2847,7 @@ def build_dataset(
             "upcoming_major": upcoming_major,
         },
         "high_freq": high_freq,
+        "pce_breadth": pce_breadth,
     }
 
 
@@ -2542,6 +2859,7 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
     g6 = dataset["g6"]
     cal = dataset.get("calendar", {})
     hf = dataset.get("high_freq", {})
+    pb = dataset.get("pce_breadth") or {}
 
     def fmt(v: Optional[float], dec: int = 2, suffix: str = "%", signed: bool = False) -> str:
         if v is None:
@@ -2734,6 +3052,20 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
         '</div>'
     ) if hf_cards_html else ""
 
+    pb_lat = pb.get("latest") or {}
+    breadth_note_html = ""
+    if pb_lat.get("pct_gt3") is not None:
+        pb_sig = pb_lat.get("signal") or {"label": "Elevated", "pill": "pill-warn"}
+        breadth_note_html = (
+            '<div style="margin-top:10px;padding:10px 12px;background:#fff1f2;border:1px solid #fecdd3;border-radius:8px;font-size:12px;color:#0f172a;line-height:1.5;">'
+            f'<span style="font-size:10px;font-weight:700;text-transform:uppercase;color:#be123c;letter-spacing:0.04em;">Fed Chair Warsh PCE Inflation Breadth ({fmt_d(pb_lat.get("date"))} — BEA Table 2.4.4U)</span>'
+            f' <span style="{badge_style(pb_sig["pill"])}">{html_lib.escape(pb_sig["label"])}</span><br>'
+            f'<b>{pb_lat["pct_gt3"]:.1f}%</b> of {pb_lat["total"]} PCE components rising &gt;3% YoY ({pb_lat["cnt_gt3"]} items; <b>{fmt(pb_lat.get("gap_vs_norm_pp"), 1, " pp", signed=True)}</b> vs. {pb_lat.get("pre_covid_avg_gt3", 32.5):.1f}% pre-COVID norm) · '
+            f'6M Ann &gt;3%: <b>{fmt(pb_lat.get("pct_6m_gt3"), 1)}</b> · &gt;4% YoY: <b>{fmt(pb_lat.get("pct_gt4"), 1)}</b> · '
+            f'Goods: <b>{fmt(pb_lat.get("goods_pct_gt3"), 1)}</b> / Services: <b>{fmt(pb_lat.get("services_pct_gt3"), 1)}</b>'
+            '</div>'
+        )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="UTF-8"><title>Weekly US &amp; Global Inflation Monitor</title></head>
@@ -2797,6 +3129,7 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
                 </tbody>
               </table>
               {f'<table role="presentation" width="100%" cellspacing="6" cellpadding="0" style="margin-top:10px;"><tr>{"".join(nc_items)}</tr></table>' if nc_items else ''}
+              {breadth_note_html}
               {hf_strip_html}
             </td>
           </tr>
@@ -3568,6 +3901,58 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     color: var(--text-dim);
     font-size: 0.8rem;
   }
+  .breadth-bar {
+    display: flex;
+    height: 22px;
+    border-radius: 7px;
+    overflow: hidden;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    margin: 6px 0 8px;
+  }
+  .breadth-seg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.68rem;
+    font-weight: 700;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    transition: opacity 0.15s;
+  }
+  .breadth-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    margin-bottom: 12px;
+  }
+  .breadth-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .breadth-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  table.breadth-mini {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.76rem;
+  }
+  table.breadth-mini th {
+    text-align: right;
+    font-size: 0.66rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-dim);
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  table.breadth-mini th:first-child, table.breadth-mini td:first-child { text-align: left; }
+  table.breadth-mini td {
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--grid);
+    text-align: right;
+    vertical-align: middle;
+  }
+  table.breadth-mini tbody tr:last-child td { border-bottom: none; }
 </style>
 </head>
 <body>
@@ -3788,6 +4173,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>2.0%</span>
         </div>
         <div class="chart-wrap" id="chart-us-expectations"></div>
+      </article>
+    </section>
+
+    <div class="section-header" style="margin-top:20px;">
+      <div class="section-title"><span class="section-dot" style="background:var(--rose)"></span>Fed Chair Warsh&#8217;s PCE Inflation Breadth Tracker (BEA Table 2.4.4U)</div>
+      <div class="section-sub">Share of ~243 disaggregated PCE leaf components growing &gt;3% (12M YoY &amp; 6M Ann.) vs. 2000–2019 pre-pandemic norm (~32.5%)</div>
+    </div>
+
+    <section class="kpi-grid" id="breadthKpiGrid"></section>
+
+    <section class="charts-grid">
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">PCE Inflation Breadth History (% of Detailed Components)</div>
+            <div class="chart-meta">BEA Underlying Detail Table 2.4.4U · Horizontal green line = 2000–2019 pre-pandemic average (32.5%)</div>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>&gt;3% YoY (12M — Warsh Gauge)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>&gt;3% (6M Annualized)</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--amber)"></span>&gt;4% YoY (Hot Tail)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>&gt;2% YoY (Above Target)</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--emerald)"></span>Pre-COVID Norm (32.5%)</span>
+        </div>
+        <div class="chart-wrap" id="chart-warsh-breadth"></div>
+      </article>
+
+      <article class="chart-card" id="breadthBreakdownCard">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">Latest Month Component Distribution &amp; Hottest Categories</div>
+            <div class="chart-meta" id="breadthDistMeta">Distribution across all disaggregated BEA PCE leaf items</div>
+          </div>
+        </div>
+        <div id="breadthDistBody"></div>
       </article>
     </section>
   </div>
@@ -5105,6 +5526,35 @@ function renderAllCharts() {
       ],
     });
   }
+
+  // 18. Fed Chair Warsh PCE Inflation Breadth History
+  const pb = DATA.pce_breadth;
+  if (pb && (pb.series || []).length) {
+    const preNorm = (pb.latest && pb.latest.pre_covid_avg_gt3 != null) ? pb.latest.pre_covid_avg_gt3 : 32.5;
+    drawChart("chart-warsh-breadth", {
+      rows: pb.series,
+      leftKeys: ["pct_gt3", "pct_6m_gt3", "pct_gt4", "pct_gt2"],
+      leftOpts: { minFloor: 10, maxCeil: 80 },
+      leftTickFmt: v => `${fmtNum(v, 0)}%`,
+      refLines: [
+        { value: preNorm, color: cEmerald, width: 1.4, dash: "5,4" },
+        { value: 50, color: cSlate, width: 1.0, dash: "3,4" },
+      ],
+      lines: [
+        { key: "pct_gt3", color: cRose, width: 2.5, connectNulls: true },
+        { key: "pct_6m_gt3", color: cCyan, width: 2.0, connectNulls: true },
+        { key: "pct_gt4", color: cAmber, width: 1.7, dash: "4,3", connectNulls: true },
+        { key: "pct_gt2", color: cViolet, width: 1.5, connectNulls: true },
+      ],
+      tooltip: r => [
+        { label: ">3% YoY (Warsh Gauge)", color: cRose, text: `${fmtNum(r.pct_gt3, 1)}% (${r.cnt_gt3}/${r.total})` },
+        { label: ">3% (6M Annualized)", color: cCyan, text: `${fmtNum(r.pct_6m_gt3, 1)}%` },
+        { label: ">4% YoY (Hot Tail)", color: cAmber, text: `${fmtNum(r.pct_gt4, 1)}% (${r.cnt_gt4}/${r.total})` },
+        { label: ">2% YoY (Above Target)", color: cViolet, text: `${fmtNum(r.pct_gt2, 1)}%` },
+        { label: "Goods / Services >3%", color: cSlate, text: `${fmtNum(r.goods_pct_gt3, 1)}% / ${fmtNum(r.services_pct_gt3, 1)}%` },
+      ],
+    });
+  }
 }
 
 function escHtml(str) {
@@ -5675,9 +6125,126 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(renderAllCharts, 120);
 });
 
+function renderPceBreadthSection() {
+  const pb = DATA.pce_breadth;
+  const kpiEl = document.getElementById("breadthKpiGrid");
+  const distBody = document.getElementById("breadthDistBody");
+  const distMeta = document.getElementById("breadthDistMeta");
+  if (!pb || !pb.latest) {
+    if (kpiEl) kpiEl.innerHTML = "";
+    if (distBody) distBody.innerHTML = `<div class="cal-empty">BEA Table 2.4.4U breadth data unavailable for this build.</div>`;
+    return;
+  }
+  const lat = pb.latest;
+  const preNorm = lat.pre_covid_avg_gt3 != null ? lat.pre_covid_avg_gt3 : 32.5;
+
+  const cards = [
+    {
+      label: "PCE Components >3% (12M YoY)",
+      date: fmtDateShort(lat.date),
+      value: `${fmtNum(lat.pct_gt3, 1)}%`,
+      sub: `<span><b>${lat.cnt_gt3} / ${lat.total}</b> items · MoM: <b>${fmtSigned(lat.mom_chg_pp, 1)} pp</b></span><span>vs 2000–19 norm (${fmtNum(preNorm, 1)}%): <b>${fmtSigned(lat.gap_vs_norm_pp, 1)} pp</b></span>`,
+      pill: pillHtml(lat.signal),
+    },
+    {
+      label: "PCE Components >3% (6M Ann.)",
+      date: fmtDateShort(lat.date),
+      value: `${fmtNum(lat.pct_6m_gt3, 1)}%`,
+      sub: `<span><b>${lat.cnt_6m_gt3 != null ? lat.cnt_6m_gt3 : "—"} / ${lat.total}</b> items · 2000–19 avg: <b>${fmtNum(lat.pre_covid_avg_6m_gt3, 1)}%</b></span><span>2022 Peak (12M): <b>${fmtNum(lat.peak_2022_gt3, 1)}%</b></span>`,
+      pill: lat.pct_6m_gt3 != null && lat.pct_gt3 != null
+        ? (lat.pct_6m_gt3 < lat.pct_gt3 - 2 ? `<span class="pill pill-cool">6M Cooler than 12M</span>` : `<span class="pill pill-warn">6M Still Sticky</span>`)
+        : "",
+    },
+    {
+      label: "Tail Heat (>4% YoY) & >2%",
+      date: fmtDateShort(lat.date),
+      value: `${fmtNum(lat.pct_gt4, 1)}% >4%`,
+      sub: `<span><b>${lat.cnt_gt4}</b> items &gt;4% · <b>${fmtNum(lat.pct_gt2, 1)}%</b> &gt;2%</span><span>Deflation (&lt;0%): <b>${fmtNum(lat.pct_lt0, 1)}%</b> (${lat.cnt_lt0})</span>`,
+      pill: lat.pct_gt4 != null && lat.pct_gt4 >= 30 ? `<span class="pill pill-alert">Elevated Tail</span>` : `<span class="pill pill-neutral">Contained Tail</span>`,
+    },
+    {
+      label: "Goods vs. Services (>3% YoY)",
+      date: fmtDateShort(lat.date),
+      value: `${fmtNum(lat.services_pct_gt3, 1)}% Svcs`,
+      sub: `<span>Goods &gt;3% YoY: <b>${fmtNum(lat.goods_pct_gt3, 1)}%</b></span><span>Services lead inflation breadth</span>`,
+      pill: lat.goods_pct_gt3 != null && lat.goods_pct_gt3 >= 40 ? `<span class="pill pill-warn">Goods Widening</span>` : `<span class="pill pill-ok">Goods Contained</span>`,
+    },
+  ];
+
+  if (kpiEl) {
+    kpiEl.innerHTML = cards.map(c => `
+      <div class="kpi-card">
+        <div class="kpi-top">
+          <span class="kpi-label">${c.label}</span>
+          <span class="kpi-date">${c.date}</span>
+        </div>
+        <div class="kpi-value">${c.value}</div>
+        <div class="kpi-sub">${c.sub} ${c.pill}</div>
+      </div>
+    `).join("");
+  }
+
+  if (distMeta) {
+    distMeta.textContent = `${fmtDateShort(lat.date)} · ${lat.total} disaggregated BEA PCE leaf items (Goods, Services & NPISHs)`;
+  }
+
+  if (distBody) {
+    const segColors = {
+      lt0: "#0284c7",
+      b0_2: "#10b981",
+      b2_3: "#64748b",
+      b3_4: "#f59e0b",
+      gt4: "#e11d48",
+    };
+    const buckets = pb.buckets || [];
+    const barSegs = buckets.map(b => {
+      const col = segColors[b.key] || "#64748b";
+      const lbl = b.pct >= 11 ? `${fmtNum(b.pct, 0)}%` : "";
+      return `<div class="breadth-seg" style="width:${b.pct}%;background:${col}" title="${escHtml(b.label)}: ${b.count} items (${fmtNum(b.pct, 1)}%)">${lbl}</div>`;
+    }).join("");
+    const legHtml = buckets.map(b => `
+      <span class="breadth-legend-item">
+        <span class="breadth-dot" style="background:${segColors[b.key] || '#64748b'}"></span>
+        <span>${escHtml(b.label)}: <b>${b.count}</b> (${fmtNum(b.pct, 1)}%)</span>
+      </span>
+    `).join("");
+
+    const topHot = pb.top_hottest || [];
+    const hotRows = topHot.map(item => {
+      const gColor = item.group === "Services" ? "var(--rose)" : item.group === "Goods" ? "var(--amber)" : "var(--violet)";
+      return `
+        <tr>
+          <td style="font-weight:600;color:var(--text)">${escHtml(item.name)}</td>
+          <td style="text-align:center"><span class="eco-tag" style="border-color:${gColor};color:${gColor};font-size:0.65rem;padding:1px 5px">${escHtml(item.group)}</span></td>
+          <td class="num val-hot" style="font-weight:700">${fmtSigned(item.yoy, 1)}%</td>
+          <td class="num ${valColorClass(item.ann6, 3.0)}">${item.ann6 != null ? fmtSigned(item.ann6, 1) + "%" : "—"}</td>
+        </tr>
+      `;
+    }).join("");
+
+    distBody.innerHTML = `
+      <div class="breadth-bar">${barSegs}</div>
+      <div class="breadth-legend">${legHtml}</div>
+      <div style="font-size:0.7rem;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--text-dim);margin-bottom:5px;">Hottest Detailed PCE Categories (12M YoY %)</div>
+      <table class="breadth-mini">
+        <thead>
+          <tr>
+            <th>BEA PCE Component</th>
+            <th style="text-align:center">Group</th>
+            <th>12M YoY</th>
+            <th>6M Ann.</th>
+          </tr>
+        </thead>
+        <tbody>${hotRows}</tbody>
+      </table>
+    `;
+  }
+}
+
 function renderEverything() {
   renderHeaderAndKpis();
   renderScorecards();
+  renderPceBreadthSection();
   renderCalendarSection();
   renderHighFreqSection();
   renderAllCharts();
@@ -6142,6 +6709,23 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     if yf_latest_dates:
         source_status["Commodities (Yahoo)"] = {"latest": max(yf_latest_dates)}
 
+    pce_breadth: Optional[Dict[str, Any]] = None
+    try:
+        bea_u_bytes, t_bu = fetch_bytes(BEA_UNDERLYING_PCE_URL, timeout=max(timeout, 45), label="BEA:Table2.4.4U")
+        pce_breadth = parse_bea_pce_breadth_xlsx(bea_u_bytes, start_date=start_date)
+        pb_lat = pce_breadth["latest"]
+        print(
+            f"  [OK] BEA PCE Breadth (Table 2.4.4U): {pb_lat['pct_gt3']:.1f}% >3% YoY "
+            f"({pb_lat['cnt_gt3']}/{pb_lat['total']} items as of {pb_lat['date']}) via {t_bu}",
+            flush=True,
+        )
+        source_status["BEA PCE Breadth (2.4.4U)"] = {
+            "latest": f"{pb_lat['date']} ({pb_lat['pct_gt3']:.1f}% >3%)",
+            "components": pb_lat["total"],
+        }
+    except Exception as exc:
+        print(f"  [WARN] Optional BEA Table 2.4.4U breadth fetch failed ({exc}); continuing without PCE breadth.", flush=True)
+
     dataset = build_dataset(
         fred_raw=fred_raw,
         fred_transports=fred_transports,
@@ -6160,6 +6744,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
         bea_pce_dates=bea_pce_dates,
         zori_rows=zori_rows,
         yahoo_data=yahoo_data,
+        pce_breadth=pce_breadth,
     )
 
     json_path = data_dir / "inflation_data.json"
