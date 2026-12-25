@@ -25,6 +25,11 @@ A **zero-dependency Python + self-contained HTML** macroeconomic dashboard monit
   - **This Week's G6 Inflation Calendar**: live market consensus vs. prior for every inflation-related release (FairEconomy/ForexFactory weekly feed), times in HKT, with `Hotter`/`Cooler`/`In-Line` bias, economy filter chips and an "Upcoming Only" toggle.
   - **Upcoming Major Release Schedule (next ~60 days)**: BEA release-dates API (PCE), official BLS CPI/PPI schedules, and Eurostat/ONS/SBJ/StatCan/ABS cadence, paired with Cleveland Fed nowcasts (US CPI/PCE) or live consensus where available.
   - **Market Expectations**: TIPS breakevens (`T5YIE`, `T10YIE`, `T5YIFR`), Cleveland Fed expected inflation model (`EXPINF1YR`, `EXPINF2YR`, `EXPINF5YR`, `EXPINF10YR`) and UMich 1Y, shown as a term-structure curve plus history chart.
+- **High-Frequency & Leading US Signals Tab** (also summarized in the weekly email):
+  - **Energy & Fuel (Daily/Weekly)**: EIA Weekly Retail Gasoline (`GASREGW`) & Diesel (`GASDESW`), Daily WTI Crude (`DCOILWTICO`), Henry Hub Natural Gas (`DHHNGSP`), and NYMEX RBOB Gasoline Futures (`RB=F`).
+  - **Food, Industrial & FX Inputs (Daily)**: COMEX Copper Futures (`HG=F`), Invesco DB Agriculture ETF (`DBA`), and Federal Reserve Broad Trade-Weighted US Dollar Index (`DTWEXBGS`, inverted to show import-price pass-through) vs. US Headline PPI.
+  - **Shelter Pipeline**: Zillow Observed Rent Index (`ZORI`, public CSV) and Zillow Home Value Index (`USAUCSFRCONDOSMSAMID`) overlaid against US CPI Shelter and CPI Rent to track the 9–12 month shelter inflation pipeline.
+  - **Mid-Month Corporate Pricing Pipeline**: Empire State (`PPCDISA066MSFRBNY` / `PRCDISA066MSFRBNY`) and Philly Fed (`PPCDFSA066MSFRBPHI` / `PRCDFSA066MSFRBPHI`) Prices Paid & Prices Received diffusion indices released 3–4 weeks ahead of official PPI/CPI.
 
 ## On-Demand Refresh (Capture Newly Released Data Anytime)
 

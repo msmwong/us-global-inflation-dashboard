@@ -17,6 +17,9 @@ Fetches live official inflation data from:
     OECD SDMX Monthly Australia CPI indicator
   - FairEconomy / ForexFactory Live Weekly Economic Calendar (G6 inflation consensus)
   - BEA Official Machine-Readable Release Schedule (US PCE / Core PCE dates)
+  - High-Frequency & Leading US Signals: EIA weekly gas/diesel & daily WTI/NatGas/Broad USD +
+    Regional Fed Prices Paid/Received (FRED), Zillow Observed Rent Index (ZORI), and Yahoo Finance
+    daily commodities (RBOB Gasoline, Copper, Agriculture ETF)
 
 Outputs:
   - data/inflation_data.json
@@ -41,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -77,6 +81,8 @@ OECD_AUS_MONTHLY_URL = (
 )
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 BEA_RELEASE_DATES_URL = "https://apps.bea.gov/API/signup/release_dates.json"
+ZILLOW_ZORI_URL = "https://files.zillowstatic.com/research/public_csvs/zori/Metro_zori_uc_sfrcondomfr_sm_month.csv"
+YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range={range_str}&interval={interval}"
 DASHBOARD_URL = f"https://{REPO_OWNER}.github.io/{REPO_NAME}/"
 
 # Confirmed official BLS 08:30 ET release schedules (2026-2027) for US CPI and PPI
@@ -142,6 +148,16 @@ FRED_SERIES: Dict[str, Dict[str, str]] = {
     "EXPINF5YR": {"name": "Cleveland Fed 5-Year Expected Inflation", "units": "Percent", "freq": "Monthly"},
     "EXPINF10YR": {"name": "Cleveland Fed 10-Year Expected Inflation", "units": "Percent", "freq": "Monthly"},
     "MICH": {"name": "UMich 1-Year Inflation Expectations", "units": "Percent", "freq": "Monthly"},
+    "GASREGW": {"name": "US Regular Retail Gasoline Price ($/gal)", "units": "USD/gal", "freq": "Weekly"},
+    "GASDESW": {"name": "US Retail Diesel Price ($/gal)", "units": "USD/gal", "freq": "Weekly"},
+    "DCOILWTICO": {"name": "WTI Crude Oil Spot Price ($/bbl)", "units": "USD/bbl", "freq": "Daily"},
+    "DHHNGSP": {"name": "Henry Hub Natural Gas Spot ($/MMBtu)", "units": "USD/MMBtu", "freq": "Daily"},
+    "DTWEXBGS": {"name": "Nominal Broad US Dollar Index", "units": "Index", "freq": "Daily"},
+    "PPCDISA066MSFRBNY": {"name": "Empire State Mfg Prices Paid (SA)", "units": "Diffusion", "freq": "Monthly"},
+    "PPCDFSA066MSFRBPHI": {"name": "Philly Fed Mfg Prices Paid (SA)", "units": "Diffusion", "freq": "Monthly"},
+    "PRCDISA066MSFRBNY": {"name": "Empire State Mfg Prices Received (SA)", "units": "Diffusion", "freq": "Monthly"},
+    "PRCDFSA066MSFRBPHI": {"name": "Philly Fed Mfg Prices Received (SA)", "units": "Diffusion", "freq": "Monthly"},
+    "USAUCSFRCONDOSMSAMID": {"name": "Zillow Home Value Index (US All Homes)", "units": "USD", "freq": "Monthly"},
     "USREC": {"name": "NBER Recession Indicator", "units": "Binary", "freq": "Monthly"},
 }
 
@@ -1269,6 +1285,574 @@ def build_upcoming_major_schedule(
     return items
 
 
+def parse_zillow_zori_csv(csv_text: str) -> List[Tuple[str, float]]:
+    """Parse Zillow Observed Rent Index (ZORI) national row into sorted [(YYYY-MM-01, usd), ...]."""
+    reader = csv.reader(io.StringIO(csv_text))
+    header = next(reader, None)
+    if not header:
+        return []
+    date_cols: List[Tuple[int, str]] = []
+    for idx, col in enumerate(header):
+        c = col.strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", c):
+            date_cols.append((idx, c[:7] + "-01"))
+    if not date_cols:
+        return []
+    name_idx = header.index("RegionName") if "RegionName" in header else 2
+    type_idx = header.index("RegionType") if "RegionType" in header else 3
+    for row in reader:
+        if len(row) <= max(name_idx, type_idx):
+            continue
+        rname = row[name_idx].strip()
+        rtype = row[type_idx].strip().lower()
+        if rtype == "country" or rname == "United States":
+            out: List[Tuple[str, float]] = []
+            for ci, ym_iso in date_cols:
+                if ci >= len(row):
+                    continue
+                raw_v = row[ci].strip()
+                if not raw_v:
+                    continue
+                try:
+                    out.append((ym_iso, float(raw_v)))
+                except ValueError:
+                    continue
+            out.sort(key=lambda x: x[0])
+            return out
+    return []
+
+
+def parse_yahoo_chart_json(raw_text: str) -> List[Tuple[str, float]]:
+    """Parse Yahoo Finance v8 chart JSON into sorted unique-date [(YYYY-MM-DD, close), ...]."""
+    payload = json.loads(raw_text)
+    results = (payload.get("chart") or {}).get("result") or []
+    if not results:
+        return []
+    res = results[0]
+    timestamps = res.get("timestamp") or []
+    quotes = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+    closes = quotes.get("close") or []
+    by_date: Dict[str, float] = {}
+    for ts, cl in zip(timestamps, closes):
+        if ts is None or cl is None:
+            continue
+        try:
+            fval = float(cl)
+            if not math.isfinite(fval):
+                continue
+            d_iso = dt.datetime.fromtimestamp(int(ts), tz=dt.timezone.utc).strftime("%Y-%m-%d")
+            by_date[d_iso] = fval
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return sorted(by_date.items(), key=lambda x: x[0])
+
+
+def fetch_yahoo_series(symbol: str, timeout: int = 20) -> Tuple[List[Tuple[str, float]], str]:
+    """Fetch 10Y weekly history + 1M daily tail from Yahoo Finance and merge into one clean series."""
+    enc_sym = urllib.parse.quote(symbol, safe="")
+    wk_url = YAHOO_CHART_URL.format(symbol=enc_sym, range_str="10y", interval="1wk")
+    wk_txt, tr = fetch_text(wk_url, timeout=timeout, label=f"Yahoo:{symbol}:10y", user_agent="Mozilla/5.0")
+    wk_rows = parse_yahoo_chart_json(wk_txt)
+    by_date = dict(wk_rows)
+    try:
+        d_url = YAHOO_CHART_URL.format(symbol=enc_sym, range_str="1mo", interval="1d")
+        d_txt, _ = fetch_text(d_url, timeout=timeout, label=f"Yahoo:{symbol}:1mo", user_agent="Mozilla/5.0")
+        for d_iso, val in parse_yahoo_chart_json(d_txt):
+            by_date[d_iso] = val
+    except Exception:
+        pass
+    return sorted(by_date.items(), key=lambda x: x[0]), tr
+
+
+def _iso_to_date(iso: str) -> dt.date:
+    y, m, d = iso.split("-")
+    return dt.date(int(y), int(m), int(d))
+
+
+def _week_monday_iso(iso: str) -> str:
+    d = _iso_to_date(iso)
+    mon = d - dt.timedelta(days=d.weekday())
+    return mon.isoformat()
+
+
+def _nearest_val_days_ago(
+    rows: List[Tuple[str, float]],
+    target_days: int,
+    tol_days: int = 14,
+) -> Optional[float]:
+    if not rows:
+        return None
+    latest_d = _iso_to_date(rows[-1][0])
+    target_d = latest_d - dt.timedelta(days=target_days)
+    best_val: Optional[float] = None
+    best_diff = tol_days + 1
+    for d_iso, val in rows:
+        diff = abs((_iso_to_date(d_iso) - target_d).days)
+        if diff < best_diff:
+            best_diff = diff
+            best_val = val
+    return best_val if best_diff <= tol_days else None
+
+
+def _pct_change(cur: Optional[float], prev: Optional[float]) -> Optional[float]:
+    if cur is None or prev is None or prev <= 0:
+        return None
+    return ((cur / prev) - 1.0) * 100.0
+
+
+def _weekly_level_and_yoy(
+    rows: List[Tuple[str, float]],
+    min_date: str = "2014-01-01",
+) -> Tuple[Dict[str, float], Dict[str, Optional[float]]]:
+    """Bucket daily/weekly observations by ISO week Monday and compute 52-week YoY %."""
+    wk_map: Dict[str, float] = {}
+    for d_iso, val in rows:
+        if d_iso < min_date:
+            continue
+        wk_map[_week_monday_iso(d_iso)] = val
+    wks = sorted(wk_map.keys())
+    yoy_map: Dict[str, Optional[float]] = {}
+    for wk in wks:
+        d = _iso_to_date(wk)
+        prev_d = d - dt.timedelta(days=364)  # 52 weeks exact
+        prev_val: Optional[float] = None
+        for delta in (0, -7, 7, -14, 14):
+            cand = (prev_d + dt.timedelta(days=delta)).isoformat()
+            if cand in wk_map and wk_map[cand] > 0:
+                prev_val = wk_map[cand]
+                break
+        cur_val = wk_map[wk]
+        yoy_map[wk] = rnum(((cur_val / prev_val) - 1.0) * 100.0, 2) if (prev_val is not None and prev_val > 0) else None
+    return wk_map, yoy_map
+
+
+def _classify_hf_market_signal(
+    chg_1m: Optional[float],
+    yoy: Optional[float],
+    invert: bool = False,
+) -> Dict[str, str]:
+    c1 = (-chg_1m if (invert and chg_1m is not None) else chg_1m)
+    cy = (-yoy if (invert and yoy is not None) else yoy)
+    if invert:
+        if c1 is not None and c1 >= 1.5:
+            return {"code": "upside", "label": "Upside (Weak USD)", "pill": "pill-alert"}
+        if c1 is not None and c1 <= -1.5:
+            return {"code": "downside", "label": "Easing (Strong USD)", "pill": "pill-ok"}
+        if (c1 is not None and c1 >= 0.6) or (cy is not None and cy >= 3.0):
+            return {"code": "mild_upside", "label": "Mild Upside", "pill": "pill-warn"}
+        if (c1 is not None and c1 <= -0.6) or (cy is not None and cy <= -3.0):
+            return {"code": "mild_downside", "label": "Mild Easing", "pill": "pill-cool"}
+        return {"code": "inline", "label": "Neutral", "pill": "pill-neutral"}
+    if c1 is not None and (c1 >= 5.0 or (c1 >= 2.5 and cy is not None and cy >= 8.0)):
+        return {"code": "upside", "label": "Upside Pressure", "pill": "pill-alert"}
+    if c1 is not None and (c1 <= -5.0 or (c1 <= -2.5 and cy is not None and cy <= -8.0)):
+        return {"code": "downside", "label": "Easing", "pill": "pill-ok"}
+    if c1 is not None and c1 >= 1.5:
+        return {"code": "mild_upside", "label": "Mild Upside", "pill": "pill-warn"}
+    if c1 is not None and c1 <= -1.5:
+        return {"code": "mild_downside", "label": "Mild Easing", "pill": "pill-cool"}
+    if cy is not None and cy >= 8.0:
+        return {"code": "mild_upside", "label": "Elevated YoY", "pill": "pill-warn"}
+    if cy is not None and cy <= -8.0:
+        return {"code": "mild_downside", "label": "Soft YoY", "pill": "pill-cool"}
+    return {"code": "inline", "label": "Neutral", "pill": "pill-neutral"}
+
+
+def build_high_frequency_block(
+    fred_raw: Dict[str, List[Tuple[str, float]]],
+    zori_rows: List[Tuple[str, float]],
+    yahoo_data: Dict[str, List[Tuple[str, float]]],
+    us_metrics: Dict[str, List[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Assemble High-Frequency & Leading US Inflation Indicators (energy, inputs/FX, shelter, regional Fed)."""
+    gas_rows = fred_raw.get("GASREGW", [])
+    diesel_rows = fred_raw.get("GASDESW", [])
+    wti_rows = fred_raw.get("DCOILWTICO", [])
+    natgas_rows = fred_raw.get("DHHNGSP", [])
+    usd_rows = fred_raw.get("DTWEXBGS", [])
+    zhvi_rows = fred_raw.get("USAUCSFRCONDOSMSAMID", [])
+    ny_paid_rows = fred_raw.get("PPCDISA066MSFRBNY", [])
+    ph_paid_rows = fred_raw.get("PPCDFSA066MSFRBPHI", [])
+    ny_rec_rows = fred_raw.get("PRCDISA066MSFRBNY", [])
+    ph_rec_rows = fred_raw.get("PRCDFSA066MSFRBPHI", [])
+
+    rbob_rows = yahoo_data.get("RB=F", [])
+    copper_rows = yahoo_data.get("HG=F", [])
+    agri_rows = yahoo_data.get("DBA", [])
+
+    # 1. Weekly Energy & Fuel chart series (2015+)
+    gas_wk, gas_yoy_wk = _weekly_level_and_yoy(gas_rows)
+    dsl_wk, dsl_yoy_wk = _weekly_level_and_yoy(diesel_rows)
+    wti_wk, wti_yoy_wk = _weekly_level_and_yoy(wti_rows)
+    rbob_wk, rbob_yoy_wk = _weekly_level_and_yoy(rbob_rows)
+    ng_wk, _ = _weekly_level_and_yoy(natgas_rows)
+
+    energy_dates = sorted(
+        d for d in (set(gas_wk) | set(dsl_wk) | set(wti_wk) | set(rbob_wk))
+        if d >= "2015-01-01"
+    )
+    energy_weekly = [
+        {
+            "date": d,
+            "gas": rnum(gas_wk.get(d), 3),
+            "gas_yoy": gas_yoy_wk.get(d),
+            "diesel": rnum(dsl_wk.get(d), 3),
+            "diesel_yoy": dsl_yoy_wk.get(d),
+            "wti": rnum(wti_wk.get(d), 2),
+            "wti_yoy": wti_yoy_wk.get(d),
+            "rbob": rnum(rbob_wk.get(d), 3),
+            "rbob_yoy": rbob_yoy_wk.get(d),
+            "natgas": rnum(ng_wk.get(d), 2),
+        }
+        for d in energy_dates
+    ]
+
+    # 2. Weekly Inputs & FX Goods Pipeline series (2015+)
+    cop_wk, cop_yoy_wk = _weekly_level_and_yoy(copper_rows)
+    agr_wk, agr_yoy_wk = _weekly_level_and_yoy(agri_rows)
+    usd_wk, usd_yoy_wk = _weekly_level_and_yoy(usd_rows)
+    ppi_by_ym = {r["date"][:7]: r["yoy"] for r in us_metrics.get("ppi", []) if r.get("yoy") is not None}
+
+    inputs_dates = sorted(
+        d for d in (set(cop_wk) | set(agr_wk) | set(usd_wk))
+        if d >= "2015-01-01"
+    )
+    inputs_weekly = []
+    for d in inputs_dates:
+        u_yoy = usd_yoy_wk.get(d)
+        inputs_weekly.append(
+            {
+                "date": d,
+                "copper": rnum(cop_wk.get(d), 3),
+                "copper_yoy": cop_yoy_wk.get(d),
+                "agri": rnum(agr_wk.get(d), 2),
+                "agri_yoy": agr_yoy_wk.get(d),
+                "usd": rnum(usd_wk.get(d), 2),
+                "usd_yoy": u_yoy,
+                "usd_inv_yoy": rnum(-u_yoy, 2) if u_yoy is not None else None,
+                "ppi_yoy": ppi_by_ym.get(d[:7]),
+            }
+        )
+
+    # 3. Monthly Shelter Pipeline: Zillow ZORI & ZHVI vs CPI Shelter / Rent / OER (2015+)
+    zori_metrics = compute_index_metrics(zori_rows) if zori_rows else []
+    zhvi_metrics = compute_index_metrics(zhvi_rows) if zhvi_rows else []
+    zori_by_d = {r["date"]: r for r in zori_metrics}
+    zhvi_by_d = {r["date"]: r for r in zhvi_metrics}
+    shlt_by_d = {r["date"]: r for r in us_metrics.get("shelter", [])}
+    rent_by_d = {r["date"]: r for r in us_metrics.get("rent", [])}
+    oer_by_d = {r["date"]: r for r in us_metrics.get("oer", [])}
+
+    shelter_dates = sorted(
+        d for d in (set(zori_by_d) | set(zhvi_by_d) | set(shlt_by_d))
+        if d >= "2015-01-01"
+    )
+    shelter_monthly = [
+        {
+            "date": d,
+            "zori": rnum(zori_by_d[d]["level"], 0) if d in zori_by_d else None,
+            "zori_yoy": zori_by_d[d]["yoy"] if d in zori_by_d else None,
+            "zori_saar3": zori_by_d[d]["saar3"] if d in zori_by_d else None,
+            "zhvi_yoy": zhvi_by_d[d]["yoy"] if d in zhvi_by_d else None,
+            "cpi_shelter_yoy": shlt_by_d[d]["yoy"] if d in shlt_by_d else None,
+            "cpi_rent_yoy": rent_by_d[d]["yoy"] if d in rent_by_d else None,
+            "cpi_oer_yoy": oer_by_d[d]["yoy"] if d in oer_by_d else None,
+        }
+        for d in shelter_dates
+    ]
+
+    # 4. Monthly Mid-Month Corporate Pricing Pipeline: Empire State + Philly Fed
+    ny_p_d = dict(ny_paid_rows)
+    ph_p_d = dict(ph_paid_rows)
+    ny_r_d = dict(ny_rec_rows)
+    ph_r_d = dict(ph_rec_rows)
+    cg_by_d = {r["date"]: r["yoy"] for r in us_metrics.get("core_goods", [])}
+    ppi_by_d = {r["date"]: r["yoy"] for r in us_metrics.get("ppi", [])}
+
+    pipe_dates = sorted(set(ny_p_d) | set(ph_p_d) | set(ny_r_d) | set(ph_r_d))
+    pipeline_monthly = []
+    for d in pipe_dates:
+        p_vals = [v for v in (ny_p_d.get(d), ph_p_d.get(d)) if v is not None]
+        r_vals = [v for v in (ny_r_d.get(d), ph_r_d.get(d)) if v is not None]
+        pipeline_monthly.append(
+            {
+                "date": d,
+                "ny_paid": rnum(ny_p_d.get(d), 1),
+                "philly_paid": rnum(ph_p_d.get(d), 1),
+                "avg_paid": rnum(sum(p_vals) / len(p_vals), 1) if p_vals else None,
+                "ny_rec": rnum(ny_r_d.get(d), 1),
+                "philly_rec": rnum(ph_r_d.get(d), 1),
+                "avg_rec": rnum(sum(r_vals) / len(r_vals), 1) if r_vals else None,
+                "core_goods_yoy": cg_by_d.get(d),
+                "ppi_yoy": ppi_by_d.get(d),
+            }
+        )
+
+    # 5. Build Scorecard rows
+    def make_market_row(
+        rid: str,
+        name: str,
+        ticker: str,
+        category: str,
+        category_label: str,
+        freq: str,
+        rows: List[Tuple[str, float]],
+        prefix: str = "$",
+        suffix: str = "",
+        dec: int = 2,
+        cpi_link: str = "",
+        invert: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        if not rows:
+            return None
+        d_lat, v_lat = rows[-1]
+        v_1m = _nearest_val_days_ago(rows, 30, tol_days=12)
+        v_3m = _nearest_val_days_ago(rows, 91, tol_days=16)
+        v_1y = _nearest_val_days_ago(rows, 365, tol_days=18)
+        c1 = rnum(_pct_change(v_lat, v_1m), 2)
+        c3 = rnum(_pct_change(v_lat, v_3m), 2)
+        cy = rnum(_pct_change(v_lat, v_1y), 2)
+        sig = _classify_hf_market_signal(c1, cy, invert=invert)
+        return {
+            "id": rid,
+            "name": name,
+            "ticker": ticker,
+            "category": category,
+            "category_label": category_label,
+            "freq": freq,
+            "date": d_lat,
+            "latest_val": rnum(v_lat, dec),
+            "latest_fmt": f"{prefix}{v_lat:,.{dec}f}{suffix}",
+            "chg_1m": c1,
+            "chg_3m": c3,
+            "yoy": cy,
+            "chg_1m_fmt": f"{c1:+.1f}%" if c1 is not None else "—",
+            "chg_3m_fmt": f"{c3:+.1f}%" if c3 is not None else "—",
+            "yoy_fmt": f"{cy:+.1f}%" if cy is not None else "—",
+            "cpi_link": cpi_link,
+            "invert_color": invert,
+            "signal": sig,
+        }
+
+    scorecard: List[Dict[str, Any]] = []
+    market_defs = [
+        ("gasregw", "US Retail Regular Gasoline", "EIA / GASREGW", "energy", "Energy", "Weekly", gas_rows, "$", "/gal", 3, "Maps ~1:1 to CPI Motor Fuel (~3.5% wt)", False),
+        ("gasdesw", "US Retail Diesel Fuel", "EIA / GASDESW", "energy", "Energy", "Weekly", diesel_rows, "$", "/gal", 3, "Freight & goods transport pass-through", False),
+        ("wti", "WTI Crude Oil Spot", "EIA / DCOILWTICO", "energy", "Energy", "Daily", wti_rows, "$", "/bbl", 2, "Leads retail fuel & CPI Energy (1–3 wks)", False),
+        ("rbob", "RBOB Gasoline Futures", "NYMEX / RB=F", "energy", "Energy", "Daily", rbob_rows, "$", "/gal", 3, "Wholesale fuel; leads pump prices 1–2 wks", False),
+        ("natgas", "Henry Hub Natural Gas", "EIA / DHHNGSP", "energy", "Energy", "Daily", natgas_rows, "$", "/MMBtu", 2, "Leads CPI Utility Piped Gas Service", False),
+        ("copper", "COMEX Copper Futures", "COMEX / HG=F", "inputs", "Inputs & FX", "Daily", copper_rows, "$", "/lb", 3, "Industrial metals & Core Goods PPI pulse", False),
+        ("agri", "Agriculture Commodity Basket", "ETF / DBA", "inputs", "Inputs & FX", "Daily", agri_rows, "$", "", 2, "Grains, livestock & softs → CPI Food", False),
+        ("usd", "Broad US Dollar Index", "Fed / DTWEXBGS", "inputs", "Inputs & FX", "Daily", usd_rows, "", "", 2, "Inverse: stronger USD cools import/goods prices", True),
+    ]
+    for args in market_defs:
+        row_obj = make_market_row(*args)
+        if row_obj:
+            scorecard.append(row_obj)
+
+    # Shelter rows: Zillow ZORI & ZHVI
+    latest_shlt = us_metrics["shelter"][-1] if us_metrics.get("shelter") else None
+    latest_rent = us_metrics["rent"][-1] if us_metrics.get("rent") else None
+    cpi_shlt_yoy = latest_shlt["yoy"] if latest_shlt else None
+    cpi_rent_yoy = latest_rent["yoy"] if latest_rent else None
+
+    zori_lat = zori_metrics[-1] if zori_metrics else None
+    zori_gap_pp: Optional[float] = None
+    zori_sig = {"code": "inline", "label": "Unavailable", "pill": "pill-neutral"}
+    if zori_lat:
+        zy = zori_lat.get("yoy")
+        zori_gap_pp = rnum(zy - cpi_shlt_yoy, 2) if (zy is not None and cpi_shlt_yoy is not None) else None
+        if zori_gap_pp is not None and zori_gap_pp <= -0.50:
+            zori_sig = {"code": "downside", "label": "Disinflationary Drag", "pill": "pill-ok"}
+        elif zori_gap_pp is not None and zori_gap_pp >= 0.50:
+            zori_sig = {"code": "upside", "label": "Upside Risk", "pill": "pill-alert"}
+        else:
+            zori_sig = {"code": "inline", "label": "In-Line w/ Shelter", "pill": "pill-neutral"}
+        z_chg3 = rnum(((zori_lat["level"] / zori_metrics[-4]["level"]) - 1.0) * 100.0, 2) if len(zori_metrics) >= 4 else None
+        scorecard.append(
+            {
+                "id": "zori",
+                "name": "Zillow Asking Rents (ZORI)",
+                "ticker": "Zillow US Metro",
+                "category": "shelter",
+                "category_label": "Shelter",
+                "freq": "Monthly",
+                "date": zori_lat["date"],
+                "latest_val": rnum(zori_lat["level"], 0),
+                "latest_fmt": f"${zori_lat['level']:,.0f}/mo",
+                "chg_1m": zori_lat.get("mom"),
+                "chg_3m": z_chg3,
+                "yoy": zy,
+                "chg_1m_fmt": f"{zori_lat['mom']:+.2f}%" if zori_lat.get("mom") is not None else "—",
+                "chg_3m_fmt": f"{zori_lat['saar3']:.2f}% SAAR" if zori_lat.get("saar3") is not None else "—",
+                "yoy_fmt": f"{zy:+.2f}%" if zy is not None else "—",
+                "cpi_link": f"Leads CPI Shelter (~35% wt) by 9–12m ({zori_gap_pp:+.2f} pp vs CPI Shelter)" if zori_gap_pp is not None else "Leads CPI Shelter by 9–12m",
+                "invert_color": False,
+                "signal": zori_sig,
+            }
+        )
+
+    zhvi_lat = zhvi_metrics[-1] if zhvi_metrics else None
+    if zhvi_lat:
+        hy = zhvi_lat.get("yoy")
+        zhvi_sig = (
+            {"code": "upside", "label": "Upside Pressure", "pill": "pill-warn"}
+            if (hy is not None and hy >= 4.0)
+            else {"code": "downside", "label": "Cooling", "pill": "pill-ok"}
+            if (hy is not None and hy <= 1.0)
+            else {"code": "inline", "label": "Moderate", "pill": "pill-neutral"}
+        )
+        scorecard.append(
+            {
+                "id": "zhvi",
+                "name": "Zillow Home Value Index (ZHVI)",
+                "ticker": "FRED / ZHVI",
+                "category": "shelter",
+                "category_label": "Shelter",
+                "freq": "Monthly",
+                "date": zhvi_lat["date"],
+                "latest_val": rnum(zhvi_lat["level"], 0),
+                "latest_fmt": f"${zhvi_lat['level']/1000:,.1f}k",
+                "chg_1m": zhvi_lat.get("mom"),
+                "chg_3m": zhvi_lat.get("saar3"),
+                "yoy": hy,
+                "chg_1m_fmt": f"{zhvi_lat['mom']:+.2f}%" if zhvi_lat.get("mom") is not None else "—",
+                "chg_3m_fmt": f"{zhvi_lat['saar3']:.2f}% SAAR" if zhvi_lat.get("saar3") is not None else "—",
+                "yoy_fmt": f"{hy:+.2f}%" if hy is not None else "—",
+                "cpi_link": "Leads CPI Owners' Equivalent Rent (12–18m)",
+                "invert_color": False,
+                "signal": zhvi_sig,
+            }
+        )
+
+    # Regional Fed Pricing Pipeline row(s)
+    valid_pipe = [r for r in pipeline_monthly if r["avg_paid"] is not None]
+    pipe_lat = valid_pipe[-1] if valid_pipe else None
+    pipe_avg6: Optional[float] = None
+    pipe_delta: Optional[float] = None
+    pipe_sig = {"code": "inline", "label": "Steady", "pill": "pill-neutral"}
+    if pipe_lat:
+        prev6 = [r["avg_paid"] for r in valid_pipe[-7:-1] if r["avg_paid"] is not None]
+        pipe_avg6 = rnum(sum(prev6) / len(prev6), 1) if prev6 else None
+        pipe_delta = rnum(pipe_lat["avg_paid"] - pipe_avg6, 1) if pipe_avg6 is not None else None
+        prev1 = valid_pipe[-2]["avg_paid"] if len(valid_pipe) >= 2 else None
+        prev3 = valid_pipe[-4]["avg_paid"] if len(valid_pipe) >= 4 else None
+        d1 = rnum(pipe_lat["avg_paid"] - prev1, 1) if prev1 is not None else None
+        d3 = rnum(pipe_lat["avg_paid"] - prev3, 1) if prev3 is not None else None
+        if (pipe_delta is not None and pipe_delta >= 5.0) or pipe_lat["avg_paid"] >= 50.0:
+            pipe_sig = {"code": "upside", "label": "Hotter Pipeline", "pill": "pill-alert"}
+        elif pipe_delta is not None and pipe_delta >= 2.0:
+            pipe_sig = {"code": "mild_upside", "label": "Mild Upside", "pill": "pill-warn"}
+        elif pipe_delta is not None and pipe_delta <= -5.0:
+            pipe_sig = {"code": "downside", "label": "Cooling Pipeline", "pill": "pill-ok"}
+        elif pipe_delta is not None and pipe_delta <= -2.0:
+            pipe_sig = {"code": "mild_downside", "label": "Mild Cooling", "pill": "pill-cool"}
+        scorecard.append(
+            {
+                "id": "fed_paid",
+                "name": "Regional Fed Prices Paid (NY + Philly)",
+                "ticker": "Empire + Philly Avg",
+                "category": "pipeline",
+                "category_label": "Pricing Pipeline",
+                "freq": "Mid-Month",
+                "date": pipe_lat["date"],
+                "latest_val": pipe_lat["avg_paid"],
+                "latest_fmt": f"{pipe_lat['avg_paid']:.1f}",
+                "chg_1m": d1,
+                "chg_3m": d3,
+                "yoy": pipe_delta,
+                "chg_1m_fmt": f"{d1:+.1f} pts" if d1 is not None else "—",
+                "chg_3m_fmt": f"{d3:+.1f} pts" if d3 is not None else "—",
+                "yoy_fmt": f"{pipe_delta:+.1f} vs 6M" if pipe_delta is not None else "—",
+                "cpi_link": "Released mid-month (3–4 wks ahead of PPI/CPI)",
+                "invert_color": False,
+                "signal": pipe_sig,
+            }
+        )
+        if pipe_lat.get("avg_rec") is not None:
+            rec_prev6 = [r["avg_rec"] for r in valid_pipe[-7:-1] if r.get("avg_rec") is not None]
+            rec_avg6 = rnum(sum(rec_prev6) / len(rec_prev6), 1) if rec_prev6 else None
+            rec_delta = rnum(pipe_lat["avg_rec"] - rec_avg6, 1) if rec_avg6 is not None else None
+            r1 = rnum(pipe_lat["avg_rec"] - valid_pipe[-2]["avg_rec"], 1) if (len(valid_pipe) >= 2 and valid_pipe[-2].get("avg_rec") is not None) else None
+            r3 = rnum(pipe_lat["avg_rec"] - valid_pipe[-4]["avg_rec"], 1) if (len(valid_pipe) >= 4 and valid_pipe[-4].get("avg_rec") is not None) else None
+            rec_sig = (
+                {"code": "upside", "label": "Pass-Through Rising", "pill": "pill-alert"}
+                if ((rec_delta is not None and rec_delta >= 4.0) or pipe_lat["avg_rec"] >= 28.0)
+                else {"code": "downside", "label": "Pass-Through Easing", "pill": "pill-ok"}
+                if (rec_delta is not None and rec_delta <= -4.0)
+                else {"code": "inline", "label": "Steady", "pill": "pill-neutral"}
+            )
+            scorecard.append(
+                {
+                    "id": "fed_rec",
+                    "name": "Regional Fed Prices Received (NY + Philly)",
+                    "ticker": "Empire + Philly Avg",
+                    "category": "pipeline",
+                    "category_label": "Pricing Pipeline",
+                    "freq": "Mid-Month",
+                    "date": pipe_lat["date"],
+                    "latest_val": pipe_lat["avg_rec"],
+                    "latest_fmt": f"{pipe_lat['avg_rec']:.1f}",
+                    "chg_1m": r1,
+                    "chg_3m": r3,
+                    "yoy": rec_delta,
+                    "chg_1m_fmt": f"{r1:+.1f} pts" if r1 is not None else "—",
+                    "chg_3m_fmt": f"{r3:+.1f} pts" if r3 is not None else "—",
+                    "yoy_fmt": f"{rec_delta:+.1f} vs 6M" if rec_delta is not None else "—",
+                    "cpi_link": "Tracks firm pricing power → Core Goods CPI",
+                    "invert_color": False,
+                    "signal": rec_sig,
+                }
+            )
+
+    sc_map = {r["id"]: r for r in scorecard}
+    up_cnt = sum(1 for r in scorecard if r["signal"]["code"] in ("upside", "mild_upside"))
+    dn_cnt = sum(1 for r in scorecard if r["signal"]["code"] in ("downside", "mild_downside"))
+    ne_cnt = len(scorecard) - up_cnt - dn_cnt
+
+    return {
+        "summary": {
+            "gas": sc_map.get("gasregw"),
+            "diesel": sc_map.get("gasdesw"),
+            "wti": sc_map.get("wti"),
+            "rbob": sc_map.get("rbob"),
+            "natgas": sc_map.get("natgas"),
+            "copper": sc_map.get("copper"),
+            "agri": sc_map.get("agri"),
+            "usd": sc_map.get("usd"),
+            "shelter": {
+                "zori_date": zori_lat["date"] if zori_lat else None,
+                "zori_level": rnum(zori_lat["level"], 0) if zori_lat else None,
+                "zori_yoy": zori_lat.get("yoy") if zori_lat else None,
+                "zori_saar3": zori_lat.get("saar3") if zori_lat else None,
+                "zhvi_yoy": zhvi_lat.get("yoy") if zhvi_lat else None,
+                "cpi_shelter_yoy": cpi_shlt_yoy,
+                "cpi_rent_yoy": cpi_rent_yoy,
+                "gap_pp": zori_gap_pp,
+                "signal": zori_sig,
+            },
+            "pipeline": {
+                "date": pipe_lat["date"] if pipe_lat else None,
+                "avg_paid": pipe_lat["avg_paid"] if pipe_lat else None,
+                "ny_paid": pipe_lat["ny_paid"] if pipe_lat else None,
+                "philly_paid": pipe_lat["philly_paid"] if pipe_lat else None,
+                "avg_rec": pipe_lat["avg_rec"] if pipe_lat else None,
+                "avg6_paid": pipe_avg6,
+                "delta_vs_6m": pipe_delta,
+                "signal": pipe_sig,
+            },
+            "pulse": {"upside": up_cnt, "downside": dn_cnt, "neutral": ne_cnt},
+        },
+        "scorecard": scorecard,
+        "series": {
+            "energy_weekly": energy_weekly,
+            "inputs_weekly": inputs_weekly,
+            "shelter_monthly": shelter_monthly,
+            "pipeline_monthly": pipeline_monthly,
+        },
+    }
+
+
 def build_dataset(
     fred_raw: Dict[str, List[Tuple[str, float]]],
     fred_transports: Dict[str, str],
@@ -1285,6 +1869,8 @@ def build_dataset(
     source_status: Dict[str, Dict[str, Any]],
     ff_events: Optional[List[Dict[str, Any]]] = None,
     bea_pce_dates: Optional[List[str]] = None,
+    zori_rows: Optional[List[Tuple[str, float]]] = None,
+    yahoo_data: Optional[Dict[str, List[Tuple[str, float]]]] = None,
 ) -> Dict[str, Any]:
     # 1. Compute full monthly US metrics for every index-based FRED series
     us_metrics: Dict[str, List[Dict[str, Any]]] = {}
@@ -1896,6 +2482,13 @@ def build_dataset(
         "g6_pulse": pulse,
     }
 
+    high_freq = build_high_frequency_block(
+        fred_raw=fred_raw,
+        zori_rows=zori_rows or [],
+        yahoo_data=yahoo_data or {},
+        us_metrics=us_metrics,
+    )
+
     return {
         "meta": {
             "title": "US & Global Inflation Monitor",
@@ -1937,6 +2530,7 @@ def build_dataset(
             "this_week": ff_list,
             "upcoming_major": upcoming_major,
         },
+        "high_freq": high_freq,
     }
 
 
@@ -1947,6 +2541,7 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
     us_sc = dataset["us_scorecard"]
     g6 = dataset["g6"]
     cal = dataset.get("calendar", {})
+    hf = dataset.get("high_freq", {})
 
     def fmt(v: Optional[float], dec: int = 2, suffix: str = "%", signed: bool = False) -> str:
         if v is None:
@@ -2092,6 +2687,53 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
             '<b style="color:#0284c7;">Next Major US Releases &amp; Cleveland Fed Nowcasts:</b><br>' + "<br>".join(bits) + "</div>"
         )
 
+    hf_sum = hf.get("summary") or {}
+    hf_cards_html: List[str] = []
+    if hf_sum.get("gas"):
+        g = hf_sum["gas"]
+        w = hf_sum.get("wti") or {}
+        hf_cards_html.append(
+            '<td width="25%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;vertical-align:top;">'
+            '<div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">Retail Gas (Weekly)</div>'
+            f'<div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">{html_lib.escape(g["latest_fmt"])}</div>'
+            f'<div style="font-size:10px;color:#475569;margin-top:2px;">1M: {html_lib.escape(g["chg_1m_fmt"])} · WTI: {html_lib.escape(w.get("latest_fmt", "—"))}</div>'
+            '</td>'
+        )
+    if hf_sum.get("copper") or hf_sum.get("agri"):
+        cp = hf_sum.get("copper") or {}
+        ag = hf_sum.get("agri") or {}
+        hf_cards_html.append(
+            '<td width="25%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;vertical-align:top;">'
+            '<div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">Commodities (Daily)</div>'
+            f'<div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">Cu {html_lib.escape(cp.get("yoy_fmt", "—"))} YoY</div>'
+            f'<div style="font-size:10px;color:#475569;margin-top:2px;">Agri DBA YoY: {html_lib.escape(ag.get("yoy_fmt", "—"))}</div>'
+            '</td>'
+        )
+    sh = hf_sum.get("shelter") or {}
+    if sh.get("zori_yoy") is not None:
+        hf_cards_html.append(
+            '<td width="25%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;vertical-align:top;">'
+            '<div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">Zillow Rents (ZORI)</div>'
+            f'<div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">{fmt(sh.get("zori_yoy"))} YoY</div>'
+            f'<div style="font-size:10px;color:#475569;margin-top:2px;">vs Shelter: {fmt(sh.get("gap_pp"), 2, " pp", signed=True)}</div>'
+            '</td>'
+        )
+    pl = hf_sum.get("pipeline") or {}
+    if pl.get("avg_paid") is not None:
+        hf_cards_html.append(
+            '<td width="25%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;vertical-align:top;">'
+            '<div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">Fed Prices Paid</div>'
+            f'<div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">{pl["avg_paid"]:.1f}</div>'
+            f'<div style="font-size:10px;color:#475569;margin-top:2px;">NY {pl.get("ny_paid", "—")} · Philly {pl.get("philly_paid", "—")}</div>'
+            '</td>'
+        )
+    hf_strip_html = (
+        '<div style="margin-top:10px;">'
+        '<div style="font-size:11px;font-weight:700;color:#0369a1;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:5px;">High-Frequency &amp; Leading US Signals</div>'
+        f'<table role="presentation" width="100%" cellspacing="6" cellpadding="0"><tr>{"".join(hf_cards_html)}</tr></table>'
+        '</div>'
+    ) if hf_cards_html else ""
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="UTF-8"><title>Weekly US &amp; Global Inflation Monitor</title></head>
@@ -2155,6 +2797,7 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
                 </tbody>
               </table>
               {f'<table role="presentation" width="100%" cellspacing="6" cellpadding="0" style="margin-top:10px;"><tr>{"".join(nc_items)}</tr></table>' if nc_items else ''}
+              {hf_strip_html}
             </td>
           </tr>
 
@@ -2204,7 +2847,7 @@ def render_weekly_email_html(dataset: Dict[str, Any]) -> str:
 
           <tr>
             <td style="padding:14px 26px 20px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;line-height:1.5;">
-              <b>Methodology &amp; Sources:</b> US series from FRED (BLS/BEA/Dallas/Cleveland/Atlanta Fed). US CPI &amp; PCE surprises compare official releases against final pre-release Federal Reserve Bank of Cleveland Inflation Nowcasts; US sub-components compare latest MoM against trailing 6M average; G6 economies compare latest Headline &amp; Core YoY against prior 3-period averages. International data from Eurostat (<code>prc_hicp_minr</code>), UK ONS (<code>mm23</code>), Japan SBJ/e-Stat (2025-base), Bank of Canada Valet, and RBA Table G1 + ABS/OECD Monthly. Calendar consensus from FairEconomy/ForexFactory + BEA/BLS schedules.<br>
+              <b>Methodology &amp; Sources:</b> US series from FRED (BLS/BEA/EIA/Dallas/Cleveland/Atlanta/NY/Philly Fed). US CPI &amp; PCE surprises compare official releases against final pre-release Federal Reserve Bank of Cleveland Inflation Nowcasts; US sub-components compare latest MoM against trailing 6M average; G6 economies compare latest Headline &amp; Core YoY against prior 3-period averages. High-frequency &amp; leading signals combine EIA weekly fuel &amp; daily energy/USD, Regional Fed mid-month pricing surveys, Zillow Observed Rent Index (ZORI), and Yahoo Finance daily commodity futures. International data from Eurostat (<code>prc_hicp_minr</code>), UK ONS (<code>mm23</code>), Japan SBJ/e-Stat (2025-base), Bank of Canada Valet, and RBA Table G1 + ABS/OECD Monthly. Calendar consensus from FairEconomy/ForexFactory + BEA/BLS schedules.<br>
               Interactive self-contained HTML dashboard is also attached or live at <a href="{html_lib.escape(m["dashboard_url"])}" style="color:#0284c7;">{html_lib.escape(m["dashboard_url"])}</a>.
             </td>
           </tr>
@@ -2963,6 +3606,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button class="nav-tab" data-view="us">US Inflation Breakdown</button>
     <button class="nav-tab" data-view="global">Global G6 Monitor</button>
     <button class="nav-tab" data-view="calendar">Calendar &amp; Expectations</button>
+    <button class="nav-tab" data-view="highfreq">High-Frequency &amp; Leading</button>
   </nav>
 
   <section class="kpi-grid" id="kpiGrid"></section>
@@ -3288,6 +3932,99 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </section>
   </div>
 
+  <!-- SECTION 5: HIGH-FREQUENCY & LEADING US INFLATION SIGNALS -->
+  <div class="section-block" data-section="highfreq">
+    <div class="section-header">
+      <div class="section-title"><span class="section-dot" style="background:var(--cyan)"></span>High-Frequency &amp; Leading US Inflation Signals</div>
+      <div class="section-sub">Daily &amp; weekly energy, commodity &amp; FX inputs, Zillow new-lease asking rents vs. CPI Shelter (9–12m lead), and mid-month Regional Fed pricing surveys</div>
+    </div>
+
+    <section class="kpi-grid" id="hfKpiGrid"></section>
+
+    <div class="table-card">
+      <div class="table-toolbar">
+        <div>
+          <div class="table-toolbar-title">Real-Time &amp; Leading US Price Pressure Monitor</div>
+          <div class="table-toolbar-sub">Live EIA weekly fuel, daily commodities &amp; Broad USD, Zillow ZORI/ZHVI shelter pipeline, and NY/Philly Fed mid-month pricing surveys</div>
+        </div>
+        <div class="filter-bar" id="hfCatFilter">
+          <button class="filter-chip active" data-cat="ALL">All Signals</button>
+          <button class="filter-chip" data-cat="energy">Energy</button>
+          <button class="filter-chip" data-cat="inputs">Inputs &amp; FX</button>
+          <button class="filter-chip" data-cat="shelter">Shelter</button>
+          <button class="filter-chip" data-cat="pipeline">Pricing Pipeline</button>
+        </div>
+      </div>
+      <table class="scorecard" id="hfMonitorTable"></table>
+    </div>
+
+    <section class="charts-grid">
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">Weekly Retail Fuel &amp; Energy Momentum (YoY %)</div>
+            <div class="chart-meta">EIA Retail Gasoline &amp; Diesel, WTI Crude &amp; RBOB Futures — maps directly into CPI Energy</div>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>Retail Gasoline (GASREGW)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>Retail Diesel (GASDESW)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>WTI Crude Spot</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--cyan)"></span>RBOB Futures (RB=F)</span>
+        </div>
+        <div class="chart-wrap" id="chart-hf-energy"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">Food, Industrial &amp; FX Goods Pipeline (YoY %)</div>
+            <div class="chart-meta">Copper, Agriculture ETF (DBA) &amp; Inverted Broad USD vs. US Headline PPI YoY %</div>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--amber)"></span>Copper Futures (HG=F)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--emerald)"></span>Agriculture ETF (DBA)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Broad USD (Inverted YoY)</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--blue)"></span>US Headline PPI YoY</span>
+        </div>
+        <div class="chart-wrap" id="chart-hf-inputs"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">Shelter Pipeline: Zillow Asking Rents vs. CPI Shelter (YoY %)</div>
+            <div class="chart-meta">New-lease ZORI asking rents lead official CPI Shelter (~35% CPI weight) by 9–12 months</div>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan)"></span>Zillow Asking Rents (ZORI)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--violet)"></span>Zillow Home Values (ZHVI)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>US CPI Shelter</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--amber)"></span>US CPI Rent</span>
+        </div>
+        <div class="chart-wrap" id="chart-hf-shelter"></div>
+      </article>
+
+      <article class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">Mid-Month Corporate Pricing Pipeline: Regional Fed Surveys</div>
+            <div class="chart-meta">Empire State &amp; Philly Fed Prices Paid / Received diffusion indices (3–4 wks ahead of PPI/CPI)</div>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--rose)"></span>2-District Avg Prices Paid</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--amber)"></span>Empire State Paid</span>
+          <span class="legend-item"><span class="swatch dashed" style="border-color:var(--blue)"></span>Philly Fed Paid</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--emerald)"></span>2-District Avg Prices Received</span>
+        </div>
+        <div class="chart-wrap" id="chart-hf-pipeline"></div>
+      </article>
+    </section>
+  </div>
+
   <footer>
     <div class="verify-bar" id="verifyBar"></div>
     <div class="series-tags" id="seriesTags"></div>
@@ -3309,7 +4046,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span>Local Live Pipeline Detected</span>
           <span class="pill pill-ok">Ready</span>
         </div>
-        <div class="refresh-desc">Connected to local <code>update_dashboard.py --serve</code>. Click below to fetch all live official inflation &amp; calendar sources immediately and hot-reload charts in place.</div>
+        <div class="refresh-desc">Connected to local <code>update_dashboard.py --serve</code>. Click below to fetch all live official inflation, high-frequency &amp; calendar sources immediately and hot-reload charts in place.</div>
         <div class="field-row">
           <button class="action-btn" id="localRefreshBtn">&#8635; Run Local Live Refresh Now</button>
         </div>
@@ -3321,7 +4058,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="pill pill-neutral" id="ghRunBadge">Checking...</span>
         </div>
         <div class="refresh-desc">
-          Runs all live official feeds (FRED, Cleveland Fed, Eurostat, UK ONS, Japan e-Stat, Bank of Canada, RBA/OECD, plus live G6 calendar &amp; BEA release schedules), updates GitHub Pages, and hot-reloads the fresh dataset right into this view (~25–40s).
+          Runs all live official &amp; high-frequency feeds (FRED/EIA/Regional Fed, Cleveland Fed, Zillow ZORI, Yahoo Finance commodities, Eurostat, UK ONS, Japan e-Stat, Bank of Canada, RBA/OECD, plus live G6 calendar &amp; BEA release schedules), updates GitHub Pages, and hot-reloads the fresh dataset right into this view (~35–55s).
         </div>
         <div class="field-row">
           <input type="text" class="text-input" id="refreshReason" placeholder="Optional note (e.g. US Nov CPI release)">
@@ -3379,6 +4116,7 @@ const state = {
   shltMode: "yoy",
   calEco: "ALL",
   calUpcomingOnly: false,
+  hfCat: "ALL",
 };
 
 const SPIKE_START = "2021-04-01";
@@ -4276,6 +5014,97 @@ function renderAllCharts() {
       { label: "Cleve Fed 10Y Model", color: cViolet, text: `${fmtNum(r.expinf_10y, 2)}%` },
     ],
   });
+
+  // 14-17. High-Frequency & Leading US Inflation Signals
+  const hfSeries = (DATA.high_freq && DATA.high_freq.series) || {};
+  if ((hfSeries.energy_weekly || []).length) {
+    drawChart("chart-hf-energy", {
+      rows: hfSeries.energy_weekly.filter(r => r.gas_yoy !== null || r.wti_yoy !== null),
+      leftKeys: ["gas_yoy", "diesel_yoy", "wti_yoy", "rbob_yoy"],
+      leftOpts: { minFloor: -30, maxCeil: 30 },
+      refLines: [{ value: 0, color: cSlate, width: 1.2, dash: "4,4" }],
+      lines: [
+        { key: "gas_yoy", color: cRose, width: 2.2, connectNulls: true },
+        { key: "diesel_yoy", color: cAmber, width: 1.9, connectNulls: true },
+        { key: "wti_yoy", color: cBlue, width: 1.8, connectNulls: true },
+        { key: "rbob_yoy", color: cCyan, width: 1.6, dash: "4,3", connectNulls: true },
+      ],
+      tooltip: r => [
+        { label: "Retail Gasoline", color: cRose, text: `${fmtSigned(r.gas_yoy, 1)}% (${r.gas != null ? "$" + fmtNum(r.gas, 3) : "—"})` },
+        { label: "Retail Diesel", color: cAmber, text: `${fmtSigned(r.diesel_yoy, 1)}% (${r.diesel != null ? "$" + fmtNum(r.diesel, 3) : "—"})` },
+        { label: "WTI Crude Spot", color: cBlue, text: `${fmtSigned(r.wti_yoy, 1)}% (${r.wti != null ? "$" + fmtNum(r.wti, 2) : "—"})` },
+        { label: "RBOB Futures", color: cCyan, text: `${fmtSigned(r.rbob_yoy, 1)}% (${r.rbob != null ? "$" + fmtNum(r.rbob, 3) : "—"})` },
+      ],
+    });
+  }
+
+  if ((hfSeries.inputs_weekly || []).length) {
+    drawChart("chart-hf-inputs", {
+      rows: hfSeries.inputs_weekly.filter(r => r.copper_yoy !== null || r.agri_yoy !== null || r.usd_inv_yoy !== null),
+      leftKeys: ["copper_yoy", "agri_yoy", "usd_inv_yoy", "ppi_yoy"],
+      leftOpts: { minFloor: -15, maxCeil: 20 },
+      refLines: [{ value: 0, color: cSlate, width: 1.2, dash: "4,4" }],
+      lines: [
+        { key: "copper_yoy", color: cAmber, width: 2.0, connectNulls: true },
+        { key: "agri_yoy", color: cEmerald, width: 2.0, connectNulls: true },
+        { key: "usd_inv_yoy", color: cViolet, width: 1.9, connectNulls: true },
+        { key: "ppi_yoy", color: cBlue, width: 1.8, dash: "5,4", connectNulls: true },
+      ],
+      tooltip: r => [
+        { label: "Copper (HG=F)", color: cAmber, text: `${fmtSigned(r.copper_yoy, 1)}% (${r.copper != null ? "$" + fmtNum(r.copper, 3) : "—"})` },
+        { label: "Agri ETF (DBA)", color: cEmerald, text: `${fmtSigned(r.agri_yoy, 1)}% (${r.agri != null ? "$" + fmtNum(r.agri, 2) : "—"})` },
+        { label: "Broad USD (Inv YoY)", color: cViolet, text: `${fmtSigned(r.usd_inv_yoy, 1)}% (USD ${fmtSigned(r.usd_yoy, 1)}%)` },
+        { label: "US Headline PPI", color: cBlue, text: `${fmtNum(r.ppi_yoy, 2)}% YoY` },
+      ],
+    });
+  }
+
+  if ((hfSeries.shelter_monthly || []).length) {
+    drawChart("chart-hf-shelter", {
+      rows: hfSeries.shelter_monthly.filter(r => r.zori_yoy !== null || r.cpi_shelter_yoy !== null),
+      leftKeys: ["zori_yoy", "zhvi_yoy", "cpi_shelter_yoy", "cpi_rent_yoy"],
+      leftOpts: { minFloor: 0, maxCeil: 8 },
+      refLines: [{ value: 2.0, color: cEmerald, width: 1.2, dash: "5,4" }],
+      lines: [
+        { key: "zori_yoy", color: cCyan, width: 2.4, connectNulls: true },
+        { key: "zhvi_yoy", color: cViolet, width: 1.8, connectNulls: true },
+        { key: "cpi_shelter_yoy", color: cRose, width: 2.3, connectNulls: true },
+        { key: "cpi_rent_yoy", color: cAmber, width: 1.8, dash: "4,3", connectNulls: true },
+      ],
+      tooltip: r => [
+        { label: "Zillow Asking Rents (ZORI)", color: cCyan, text: `${fmtSigned(r.zori_yoy, 2)}%${r.zori != null ? " ($" + fmtNum(r.zori, 0) + ")" : ""}` },
+        { label: "Zillow Home Values (ZHVI)", color: cViolet, text: `${fmtSigned(r.zhvi_yoy, 2)}%` },
+        { label: "US CPI Shelter", color: cRose, text: `${fmtNum(r.cpi_shelter_yoy, 2)}%` },
+        { label: "US CPI Rent", color: cAmber, text: `${fmtNum(r.cpi_rent_yoy, 2)}%` },
+      ],
+    });
+  }
+
+  if ((hfSeries.pipeline_monthly || []).length) {
+    drawChart("chart-hf-pipeline", {
+      rows: hfSeries.pipeline_monthly.filter(r => r.avg_paid !== null),
+      leftKeys: ["avg_paid", "ny_paid", "philly_paid", "avg_rec"],
+      leftOpts: { minFloor: 0, maxCeil: 65 },
+      leftTickFmt: v => fmtNum(v, 0),
+      refLines: [
+        { value: 0, color: cSlate, width: 1.1, dash: "4,4" },
+        { value: 30, color: cEmerald, width: 1.1, dash: "5,4" },
+      ],
+      lines: [
+        { key: "avg_paid", color: cRose, width: 2.4, connectNulls: true },
+        { key: "ny_paid", color: cAmber, width: 1.5, dash: "4,3", connectNulls: true },
+        { key: "philly_paid", color: cBlue, width: 1.5, dash: "4,3", connectNulls: true },
+        { key: "avg_rec", color: cEmerald, width: 2.1, connectNulls: true },
+      ],
+      tooltip: r => [
+        { label: "2-District Avg Prices Paid", color: cRose, text: fmtNum(r.avg_paid, 1) },
+        { label: "Empire State Paid (NY)", color: cAmber, text: fmtNum(r.ny_paid, 1) },
+        { label: "Philly Fed Paid", color: cBlue, text: fmtNum(r.philly_paid, 1) },
+        { label: "2-District Avg Prices Rec.", color: cEmerald, text: fmtNum(r.avg_rec, 1) },
+        ...(r.ppi_yoy != null ? [{ label: "US Headline PPI YoY", color: cSlate, text: `${fmtNum(r.ppi_yoy, 2)}%` }] : []),
+      ],
+    });
+  }
 }
 
 function escHtml(str) {
@@ -4701,6 +5530,130 @@ document.getElementById("calUpcomingToggle").addEventListener("click", evt => {
   renderCalendarSection();
 });
 
+function renderHighFreqSection() {
+  const hf = DATA.high_freq || { summary: {}, scorecard: [] };
+  const sum = hf.summary || {};
+  const sc = hf.scorecard || [];
+
+  // 1. High-Frequency KPI cards (4)
+  const gas = sum.gas || {};
+  const wti = sum.wti || {};
+  const dsl = sum.diesel || {};
+  const cop = sum.copper || {};
+  const agr = sum.agri || {};
+  const usd = sum.usd || {};
+  const sh = sum.shelter || {};
+  const pl = sum.pipeline || {};
+
+  const kpiCards = [
+    {
+      label: "Retail Gas & Energy Pulse",
+      date: gas.date ? fmtDateShort(gas.date) : "Weekly EIA",
+      value: gas.latest_fmt || "—",
+      sub: `<span>1M: <b>${escHtml(gas.chg_1m_fmt || "—")}</b> · YoY: <b>${escHtml(gas.yoy_fmt || "—")}</b></span><span>WTI: <b>${escHtml(wti.latest_fmt || "—")}</b> · Diesel: <b>${escHtml(dsl.latest_fmt || "—")}</b></span>`,
+      pill: pillHtml(gas.signal),
+    },
+    {
+      label: "Commodities & FX Inputs",
+      date: cop.date ? fmtDateShort(cop.date) : "Daily",
+      value: cop.latest_fmt ? `Cu ${cop.latest_fmt}` : "—",
+      sub: `<span>Cu YoY: <b>${escHtml(cop.yoy_fmt || "—")}</b> · Agri DBA: <b>${escHtml(agr.yoy_fmt || "—")}</b></span><span>Broad USD: <b>${escHtml(usd.latest_fmt || "—")}</b> (${escHtml(usd.yoy_fmt || "—")})</span>`,
+      pill: pillHtml(cop.signal || agr.signal),
+    },
+    {
+      label: "Shelter Pipeline (ZORI vs CPI)",
+      date: sh.zori_date ? fmtDateShort(sh.zori_date) : "Zillow ZORI",
+      value: sh.zori_yoy != null ? `${fmtSigned(sh.zori_yoy, 2)}% ZORI` : "—",
+      sub: `<span>CPI Shelter: <b>${fmtNum(sh.cpi_shelter_yoy, 2)}%</b> · Gap: <b>${fmtSigned(sh.gap_pp, 2)} pp</b></span><span>ZHVI YoY: <b>${fmtSigned(sh.zhvi_yoy, 2)}%</b></span>`,
+      pill: pillHtml(sh.signal),
+    },
+    {
+      label: "Regional Fed Prices Paid",
+      date: pl.date ? fmtDateShort(pl.date) : "Mid-Month",
+      value: pl.avg_paid != null ? `${fmtNum(pl.avg_paid, 1)} Avg` : "—",
+      sub: `<span>NY: <b>${fmtNum(pl.ny_paid, 1)}</b> · Philly: <b>${fmtNum(pl.philly_paid, 1)}</b></span><span>Prices Rec: <b>${fmtNum(pl.avg_rec, 1)}</b> · vs 6M: <b>${fmtSigned(pl.delta_vs_6m, 1)}</b></span>`,
+      pill: pillHtml(pl.signal),
+    },
+  ];
+  const hfKpiEl = document.getElementById("hfKpiGrid");
+  if (hfKpiEl) {
+    hfKpiEl.innerHTML = kpiCards.map(c => `
+      <div class="kpi-card">
+        <div class="kpi-top">
+          <span class="kpi-label">${c.label}</span>
+          <span class="kpi-date">${c.date}</span>
+        </div>
+        <div class="kpi-value">${c.value}</div>
+        <div class="kpi-sub">${c.sub} ${c.pill}</div>
+      </div>
+    `).join("");
+  }
+
+  // 2. High-Frequency Monitor Scorecard Table
+  const hfTable = document.getElementById("hfMonitorTable");
+  if (hfTable) {
+    const filtered = sc.filter(r => state.hfCat === "ALL" || r.category === state.hfCat);
+    const catColors = {
+      energy: "var(--rose)",
+      inputs: "var(--amber)",
+      shelter: "var(--cyan)",
+      pipeline: "var(--violet)",
+    };
+    const bodyHtml = filtered.length
+      ? filtered.map(r => {
+          const c1Val = r.invert_color && r.chg_1m != null ? -r.chg_1m : r.chg_1m;
+          const cyVal = r.invert_color && r.yoy != null ? -r.yoy : r.yoy;
+          const c1Cls = r.category === "pipeline" ? valColorClass(c1Val, 2.0) : valColorClass(c1Val, 1.0);
+          const cyCls = r.category === "pipeline" ? valColorClass(cyVal, 2.0) : valColorClass(cyVal, 2.0);
+          const dotColor = catColors[r.category] || "var(--blue)";
+          return `
+            <tr>
+              <td>
+                <div class="m-name">${escHtml(r.name)}</div>
+                <div class="m-sub">${escHtml(r.ticker)}</div>
+              </td>
+              <td class="center"><span class="eco-tag" style="border-color:${dotColor};color:${dotColor};white-space:nowrap">${escHtml(r.category_label)}</span></td>
+              <td class="center" style="color:var(--text-dim)">${escHtml(r.freq)}</td>
+              <td class="num" style="font-weight:700;white-space:nowrap">${escHtml(r.latest_fmt)}</td>
+              <td class="num" style="color:var(--text-dim);white-space:nowrap">${fmtDateShort(r.date)}</td>
+              <td class="num ${c1Cls}" style="white-space:nowrap">${escHtml(r.chg_1m_fmt)}</td>
+              <td class="num" style="white-space:nowrap">${escHtml(r.chg_3m_fmt)}</td>
+              <td class="num ${cyCls}" style="font-weight:600;white-space:nowrap">${escHtml(r.yoy_fmt)}</td>
+              <td style="text-align:left;font-size:0.75rem;color:var(--text-muted)">${escHtml(r.cpi_link)}</td>
+              <td class="center">${pillHtml(r.signal)}</td>
+            </tr>
+          `;
+        }).join("")
+      : `<tr><td colspan="10" class="cal-empty">No high-frequency indicators match this category filter.</td></tr>`;
+
+    hfTable.innerHTML = `
+      <thead>
+        <tr>
+          <th>Indicator</th>
+          <th class="center">Category</th>
+          <th class="center">Freq</th>
+          <th class="num">Latest</th>
+          <th class="num">As Of</th>
+          <th class="num">1M Chg</th>
+          <th class="num">3M / SAAR</th>
+          <th class="num">YoY / vs 6M</th>
+          <th style="text-align:left">CPI / PCE Transmission</th>
+          <th class="center">Signal</th>
+        </tr>
+      </thead>
+      <tbody>${bodyHtml}</tbody>
+    `;
+  }
+}
+
+document.getElementById("hfCatFilter").addEventListener("click", evt => {
+  const btn = evt.target.closest("button[data-cat]");
+  if (!btn) return;
+  state.hfCat = btn.dataset.cat;
+  document.querySelectorAll("#hfCatFilter button").forEach(b => b.classList.toggle("active", b === btn));
+  renderHighFreqSection();
+});
+
 function wireToggle(id, stateKey, attr) {
   document.getElementById(id).addEventListener("click", evt => {
     const btn = evt.target.closest(`button[data-${attr}]`);
@@ -4726,6 +5679,7 @@ function renderEverything() {
   renderHeaderAndKpis();
   renderScorecards();
   renderCalendarSection();
+  renderHighFreqSection();
   renderAllCharts();
   renderFooter();
   const stampEl = document.getElementById("currentDataStamp");
@@ -5051,7 +6005,7 @@ def render_html(dataset: Dict[str, Any]) -> str:
 
 
 def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, Any]:
-    """Fetch all 8 official inflation & calendar feeds, build dataset, and write JSON/HTML/email outputs."""
+    """Fetch all 9 official inflation, high-frequency & calendar feeds, build dataset, and write JSON/HTML/email outputs."""
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -5059,7 +6013,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     fred_transports: Dict[str, str] = {}
     source_status: Dict[str, Dict[str, Any]] = {}
 
-    print(f"[1/8] Fetching {len(FRED_SERIES)} US FRED series from {start_date}...", flush=True)
+    print(f"[1/9] Fetching {len(FRED_SERIES)} US FRED series from {start_date}...", flush=True)
     for sid in FRED_SERIES:
         url = FRED_CSV_URL.format(series_id=sid, start_date=start_date)
         csv_text, transport = fetch_text(url, timeout=timeout, label=f"FRED:{sid}")
@@ -5072,7 +6026,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
         time.sleep(0.25)
     source_status["FRED (US)"] = {"latest": fred_raw["CPIAUCSL"][-1][0], "series_count": len(FRED_SERIES)}
 
-    print("\n[2/8] Fetching Cleveland Fed Inflation Nowcasting (YoY & MoM)...", flush=True)
+    print("\n[2/9] Fetching Cleveland Fed Inflation Nowcasting (YoY & MoM)...", flush=True)
     nc_yoy_text, t_ny = fetch_text(CLEVELAND_NOWCAST_YEAR_URL, timeout=max(timeout, 45), label="ClevelandFed:YoY")
     nc_mom_text, t_nm = fetch_text(CLEVELAND_NOWCAST_MONTH_URL, timeout=max(timeout, 45), label="ClevelandFed:MoM")
     nowcast_yoy, nc_as_of = parse_cleveland_nowcast(nc_yoy_text)
@@ -5080,7 +6034,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     print(f"  [OK] Cleveland Fed Nowcasts: {len(nowcast_yoy)} months (as of {nc_as_of}) via {t_ny}/{t_nm}", flush=True)
     source_status["Cleveland Fed Nowcast"] = {"latest": nc_as_of[:10] if nc_as_of else "Live", "months": len(nowcast_yoy)}
 
-    print("\n[3/8] Fetching Eurozone HICP from Eurostat (prc_hicp_minr)...", flush=True)
+    print("\n[3/9] Fetching Eurozone HICP from Eurostat (prc_hicp_minr)...", flush=True)
     ea_url = EUROSTAT_HICP_URL.format(start_ym=start_date[:7])
     ea_text, t_ea = fetch_text(ea_url, timeout=timeout, label="Eurostat:HICP")
     eurostat_data = parse_eurostat_hicp(ea_text)
@@ -5088,7 +6042,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     print(f"  [OK] Eurozone HICP: {len(ea_hl_dates)} months ({ea_hl_dates[0]} .. {ea_hl_dates[-1]}) via {t_ea}", flush=True)
     source_status["Eurostat (EA)"] = {"latest": ea_hl_dates[-1] if ea_hl_dates else None}
 
-    print("\n[4/8] Fetching UK CPI & Core CPI from ONS (mm23)...", flush=True)
+    print("\n[4/9] Fetching UK CPI & Core CPI from ONS (mm23)...", flush=True)
     ons_data: Dict[str, Dict[str, float]] = {}
     for code in ("d7g7", "dko8", "d7oe"):
         txt, t_ons = fetch_text(ONS_CSV_URL.format(code=code), timeout=timeout, label=f"ONS:{code}")
@@ -5098,7 +6052,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     uk_latest = max(ons_data["d7g7"].keys()) if ons_data["d7g7"] else None
     source_status["UK ONS"] = {"latest": uk_latest}
 
-    print("\n[5/8] Fetching Japan 2025-Base CPI from SBJ / e-Stat...", flush=True)
+    print("\n[5/9] Fetching Japan 2025-Base CPI from SBJ / e-Stat...", flush=True)
     jp_yoy_bytes, t_jpy = fetch_bytes(ESTAT_JP_YOY_URL, timeout=timeout, label="e-Stat:JP_YoY")
     jp_mom_bytes, t_jpm = fetch_bytes(ESTAT_JP_SAMOM_URL, timeout=timeout, label="e-Stat:JP_SAMoM")
     jp_yoy_data = parse_estat_jp_csv(
@@ -5115,14 +6069,14 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     print(f"  [OK] Japan CPI: {len(jp_ds)} months ({jp_ds[0]} .. {jp_ds[-1]}) via {t_jpy}/{t_jpm}", flush=True)
     source_status["Japan SBJ/e-Stat"] = {"latest": jp_ds[-1] if jp_ds else None}
 
-    print("\n[6/8] Fetching Canada CPI & Core measures from Bank of Canada Valet...", flush=True)
+    print("\n[6/9] Fetching Canada CPI & Core measures from Bank of Canada Valet...", flush=True)
     boc_text, t_boc = fetch_text(BOC_VALET_URL.format(start_date=start_date), timeout=timeout, label="BoC:Valet")
     boc_data = parse_boc_valet(boc_text)
     ca_ds = sorted(boc_data["STATIC_TOTALCPICHANGE"].keys())
     print(f"  [OK] Canada CPI: {len(ca_ds)} months ({ca_ds[0]} .. {ca_ds[-1]}) via {t_boc}", flush=True)
     source_status["Bank of Canada"] = {"latest": ca_ds[-1] if ca_ds else None}
 
-    print("\n[7/8] Fetching Australia CPI from RBA Table G1 + OECD Monthly...", flush=True)
+    print("\n[7/9] Fetching Australia CPI from RBA Table G1 + OECD Monthly...", flush=True)
     rba_text, t_rba = fetch_text(RBA_G1_URL, timeout=timeout, label="RBA:G1")
     rba_data = parse_rba_g1(rba_text, start_date=start_date)
     au_q_ds = sorted(rba_data["GCPIAGYP"].keys())
@@ -5140,7 +6094,7 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     au_m_latest = max(oecd_aus_monthly["headline"].keys()) if oecd_aus_monthly["headline"] else None
     source_status["RBA / ABS (AU)"] = {"latest": au_m_latest or (au_q_ds[-1] if au_q_ds else None)}
 
-    print("\n[8/8] Fetching Live Economic Calendar & Official Release Schedules...", flush=True)
+    print("\n[8/9] Fetching Live Economic Calendar & Official Release Schedules...", flush=True)
     now_utc = dt.datetime.now(dt.timezone.utc)
     ff_events: List[Dict[str, Any]] = []
     try:
@@ -5162,6 +6116,32 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
     except Exception as exc:
         print(f"  [WARN] Optional BEA release schedule fetch failed ({exc}); continuing without BEA dates.", flush=True)
 
+    print("\n[9/9] Fetching High-Frequency & Leading Feeds (Zillow ZORI + Daily Commodities)...", flush=True)
+    zori_rows: List[Tuple[str, float]] = []
+    try:
+        zori_text, t_zori = fetch_text(ZILLOW_ZORI_URL, timeout=25, label="Zillow:ZORI")
+        zori_rows = parse_zillow_zori_csv(zori_text)
+        if zori_rows:
+            print(f"  [OK] Zillow ZORI (US Asking Rents): {len(zori_rows)} months ({zori_rows[0][0]} .. {zori_rows[-1][0]}) via {t_zori}", flush=True)
+            source_status["Zillow ZORI (Rents)"] = {"latest": zori_rows[-1][0]}
+    except Exception as exc:
+        print(f"  [WARN] Optional Zillow ZORI fetch failed ({exc}); continuing without ZORI.", flush=True)
+
+    yahoo_data: Dict[str, List[Tuple[str, float]]] = {}
+    yf_latest_dates: List[str] = []
+    for sym in ("RB=F", "HG=F", "DBA"):
+        try:
+            y_rows, t_yf = fetch_yahoo_series(sym, timeout=20)
+            if y_rows:
+                yahoo_data[sym] = y_rows
+                yf_latest_dates.append(y_rows[-1][0])
+                print(f"  [OK] Yahoo {sym:<8} {len(y_rows):>4} obs ({y_rows[0][0]} .. {y_rows[-1][0]}) via {t_yf}", flush=True)
+        except Exception as exc:
+            print(f"  [WARN] Optional Yahoo Finance {sym} fetch failed ({exc}); continuing.", flush=True)
+        time.sleep(0.2)
+    if yf_latest_dates:
+        source_status["Commodities (Yahoo)"] = {"latest": max(yf_latest_dates)}
+
     dataset = build_dataset(
         fred_raw=fred_raw,
         fred_transports=fred_transports,
@@ -5178,6 +6158,8 @@ def run_refresh(start_date: str, out_dir: Path, timeout: int = 35) -> Dict[str, 
         source_status=source_status,
         ff_events=ff_events,
         bea_pce_dates=bea_pce_dates,
+        zori_rows=zori_rows,
+        yahoo_data=yahoo_data,
     )
 
     json_path = data_dir / "inflation_data.json"
